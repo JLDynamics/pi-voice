@@ -74,9 +74,5 @@ class TranscriptionNotifier(BaseHandler[STTOut, LLMIn]):
                 self.should_listen.set()
             return
 
-        if language_code:
-            logger.info("Transcription completed (language=%s): %s", language_code, transcript)
-        else:
-            logger.info("Transcription completed: %s", transcript)
-
+        logger.info("Transcription completed (%d characters)", len(transcript))
         yield from ()

@@ -20,6 +20,10 @@ Preconditions: Isolated backend launched; doctor reports PASS; working audio IO 
 
 - **No audio device**: Run `$SKILL/scripts/pv.py drive noaudio`. Voice starts with `-voice.simulateNoAudioIO YES`, sees no IO cycle, sends `{"type":"error","message":"No audio input or output is running. ..."}` and exits 3. Checks: `Voice reports missing audio IO as a readable error line`, `Voice exits with code 3 (audio unavailable), not a crash`, `no uncaught exception in Voice stderr`. Evidence: `noaudio.ndjson`, `checks.json`, and the Voice stderr log under `logs/`.
 
+## Standalone benchmark
+
+Run `uv run python .cursor/skills/verify-pi-voice/scripts/benchmark.py --repeat 2` from the repo root. It manages its own backend and synthetic speaker enrollment. See the [benchmark guide](../../../../benchmarks/README.md) for prerequisites and measurements.
+
 ## Gotchas
 - Driving `--via backend` skips Voice.app's own session.update, so `spawn_thinking` and `stop_thinking` tools are omitted and Agent tool behavior is absent.
 - Running `--via voice` with the laptop lid closed stops Voice with "No audio input or output is running" (exit 3); the drive reports NOT VERIFIED with that reason. `drive noaudio` covers that path on purpose.

@@ -58,7 +58,4 @@ Status as of the agent-friendly refactor (see `docs/refactor/PLAN.md`):
   complete `[Pi result …]` but spoken as partial. This needs a product decision
   before a cross-language test (plan unit U11).
 
-CI now runs existing TypeScript and Swift tests as well as Python checks.
-TypeScript typechecking remains a gap: Node's type stripping does not check
-arity or types. The child-argument mismatch demonstrates why runtime tests
-alone are insufficient.
+CI runs TypeScript typechecking and extension tests, Swift typechecking for the three apps, Swift runtime tests and Python checks. Run the matching commands in `CLAUDE.md` before reporting results.

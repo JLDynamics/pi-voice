@@ -216,6 +216,11 @@ class TestHealth:
                 msg = ws.receive_json()
                 assert msg["type"] == "error"
                 assert msg["error"]["type"] == "server_starting"
+            unit.ready_gate.mark(False)
+            body = client.get("/health").json()
+            assert (body["status"], body["ready"]) == ("failed", False)
+            with client.websocket_connect("/v1/realtime") as ws:
+                assert ws.receive_json()["error"]["type"] == "server_setup_failed"
 
 
 class TestConnection:

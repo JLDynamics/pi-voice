@@ -3,7 +3,7 @@ import { createWriteStream, existsSync, readFileSync, unlinkSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ChildPid, ShortResult, UserText, VoiceEvent, WorkId } from "./voice.ts";
+import type { ChildPid, ShortResult, UserText, VoiceEvent, WorkId } from "./voice-core.ts";
 
 export type VoiceLease = {
   ownerPid: number;

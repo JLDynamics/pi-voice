@@ -9,32 +9,17 @@ from typing import Any, Optional
 
 import httpx
 from openai import OpenAI
-from openai.types.realtime.conversation_item import (
-    RealtimeConversationItemAssistantMessage,
-    RealtimeConversationItemFunctionCall,
-    RealtimeConversationItemFunctionCallOutput,
-)
-from openai.types.realtime.realtime_conversation_item_assistant_message import (
-    Content as AssistantContent,
-)
-from openai.types.responses import ResponseFunctionToolCall
-from pydantic import BaseModel, ConfigDict, Field
 
 from chatbot.baseHandler import BaseHandler
-from chatbot.LLM.chat import Chat, ChatItemError, SupportedItem
+from chatbot.LLM.chat import Chat, ChatItemError
 from chatbot.LLM.chat_factories import build_active_chat, make_system_message, make_user_message
 from chatbot.LLM.compaction_prompt import CompactGenerateFn, build_compactor
-from chatbot.LLM.provider_events import (
-    AssistantMessage,
-    ProviderEvent,
-    TextDelta,
-    ToolCall,
-    Usage,
-)
-from chatbot.LLM.sentence_batcher import SentenceBatcher
+from chatbot.LLM.generation import GenerationState, GenerationTransaction, Turn
+from chatbot.LLM.provider_events import ProviderEvent
+from chatbot.LLM.response_delivery import ResponseDelivery
 from chatbot.LLM.server_tools import MAX_TOOL_ROUNDS, TOOL_TIME_BUDGET_S, ServerToolExecutor
 from chatbot.LLM.text_prompt import build_text_system_prompt
-from chatbot.LLM.utils import remove_unspeechable, resolve_auto_language
+from chatbot.LLM.utils import resolve_auto_language
 from chatbot.LLM.voice_output import PlanningDetected, voice_events
 from chatbot.LLM.voice_prompt import build_voice_system_prompt
 from chatbot.pipeline.cancel_scope import CancelScope
@@ -43,9 +28,9 @@ from chatbot.pipeline.messages import (
     EndOfResponse,
     LLMResponseChunk,
     TokenUsage,
-    ToolActivity,
 )
 from chatbot.pipeline.speculative_turns import SpeculativeTurnTracker
+from chatbot.pipeline.turn_trace import trace
 from chatbot.utils.utils import is_out_of_band, response_wants_audio
 
 logger = logging.getLogger(__name__)
@@ -63,79 +48,6 @@ LOCAL_GATEWAY_API_KEY = "not-needed"
 SerializeFn = Callable[[Chat], Any]
 RequestFn = Callable[[Any, dict[str, Any]], Any]
 EventIteratorFn = Callable[[Any], Iterator[ProviderEvent]]
-
-
-class _Turn(BaseModel):
-    """Per-request context threaded through generation (immutable for the turn)."""
-
-    model_config = ConfigDict(arbitrary_types_allowed=True)
-
-    language_code: Optional[str]
-    gen: int | None
-    runtime_config: Any
-    response: Any
-    turn_id: str | None
-    turn_revision: int | None
-    speech_stopped_at_s: float | None
-    wants_audio: bool
-
-    def interrupted(
-        self,
-        cancel_scope: CancelScope | None,
-        speculative_turns: SpeculativeTurnTracker | None,
-    ) -> bool:
-        """True when this turn must no longer emit: superseded generation or stale speculative turn."""
-        stale_gen = cancel_scope is not None and self.gen is not None and cancel_scope.is_stale(self.gen)
-        stale_turn = speculative_turns is not None and not speculative_turns.is_latest(self.turn_id, self.turn_revision)
-        return bool(stale_gen or stale_turn)
-
-
-class _GenState(BaseModel):
-    """Mutable accumulators collected while consuming a turn's events."""
-
-    model_config = ConfigDict(arbitrary_types_allowed=True)
-
-    # The chat serialised for each model call this response. Items recorded
-    # mid-response (assistant text, tool calls, tool outputs) are appended here
-    # so the next server-side tool round sees them.
-    active_chat: Chat | None = None
-    tools: list[ResponseFunctionToolCall] = Field(default_factory=list)
-    pending: list[SupportedItem] = Field(default_factory=list)
-    recorded_item_ids: set[str] = Field(default_factory=set)
-    recorded_call_ids: set[str] = Field(default_factory=set)
-    clean_text: str = ""  # filtered text, kept only for the debug log
-    input_tokens: int = 0  # summed over every model call in the response
-    output_tokens: int = 0
-
-    def note_usage(self, event: Usage) -> None:
-        """Accumulate token accounting from one model call."""
-        self.input_tokens += event.input_tokens
-        self.output_tokens += event.output_tokens
-
-    def buffer_assistant(self, content: list[AssistantContent]) -> None:
-        """Queue a complete assistant message for the end-of-turn write-back."""
-        self.pending.append(RealtimeConversationItemAssistantMessage(type="message", role="assistant", content=content))
-
-
-class _GenerationTx:
-    """Tracks whether a transactional generation wrote history it must roll back."""
-
-    def __init__(self, original_chat: Chat, user_message_id: str | None) -> None:
-        self._original_chat = original_chat
-        self._user_message_id = user_message_id
-        self.committed = False
-        self._rolled_back = False
-
-    def rollback(self, state: _GenState) -> None:
-        """Remove this generation's provisional writes unless it committed. Idempotent."""
-        if self._user_message_id is None or self.committed or self._rolled_back:
-            return
-        self._original_chat.rollback_generation(
-            self._user_message_id,
-            item_ids=state.recorded_item_ids,
-            call_ids=state.recorded_call_ids,
-        )
-        self._rolled_back = True
 
 
 class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
@@ -210,7 +122,7 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
     _extra_body: Optional[dict[str, Any]] = None
     server_tools: ServerToolExecutor | None = None
     first_spoken_token_s: float = FIRST_SPOKEN_TOKEN_S
-    _stream_turn: _Turn | None = None
+    _stream_turn: Turn | None = None
     _stream_speak_deadline: float | None = None
     _stream_speak_pending: bool = False
 
@@ -283,23 +195,10 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
 
     # ── speculative-turn / cancellation gating ─────────────────────────────────
 
-    def _generation_is_stale(self, gen: int | None) -> bool:
-        return gen is not None and self.cancel_scope is not None and self.cancel_scope.is_stale(gen)
-
     def _turn_output_allowed(self, turn_id: str | None, turn_revision: int | None) -> bool:
         if self.speculative_turns is None:
             return True
         return self.speculative_turns.is_latest(turn_id, turn_revision)
-
-    def _can_release(self, turn: _Turn) -> bool:
-        if turn.wants_audio and self.speculative_turns is not None:
-            if not self.speculative_turns.release_reply(turn.turn_id, turn.turn_revision):
-                return False
-        return not self._is_interrupted(turn)
-
-    def _is_interrupted(self, turn: _Turn) -> bool:
-        """Single staleness predicate: superseded generation or stale speculative turn."""
-        return turn.interrupted(self.cancel_scope, self.speculative_turns)
 
     def _abort_stream_if_needed(self, api_response: Any) -> bool:
         """Stop a stream that was cancelled or that never started speaking.
@@ -310,7 +209,7 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
         HTTP read timeout without ever reaching ``_consume_streaming``.
         """
         turn = self._stream_turn
-        if turn is not None and self._is_interrupted(turn):
+        if turn is not None and turn.interrupted():
             logger.info("LLM generation cancelled (interruption)")
             self._close_response(api_response)
             return True
@@ -328,11 +227,13 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
         return False
 
     def _note_spoken_token(self) -> None:
+        turn = self._stream_turn
+        if self._stream_speak_pending and turn and turn.speech_stopped_at_s is not None:
+            trace(
+                turn.turn_id, turn.turn_revision, "model_text", 1000 * (time.perf_counter() - turn.speech_stopped_at_s)
+            )
         self._stream_speak_pending = False
         self._stream_speak_deadline = None
-
-    def _runs_server_side(self, tool_name: str) -> bool:
-        return self.server_tools is not None and self.server_tools.handles(tool_name)
 
     def _apply_config(
         self,
@@ -356,250 +257,6 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
             )
             chat.add_item(make_system_message(full_instructions))
 
-    # ── output helpers ──────────────────────────────────────────────────────--
-
-    @staticmethod
-    def _spoken_text(turn: _Turn, raw: str) -> str:
-        """Text the client should speak: verbatim for text-only turns, TTS-filtered for audio."""
-        return raw if not turn.wants_audio else remove_unspeechable(raw)
-
-    @staticmethod
-    def _fold_bookkeeping_event(event: ProviderEvent, state: _GenState) -> bool:
-        """Fold Usage/AssistantMessage events into the state. Returns True if handled."""
-        if isinstance(event, Usage):
-            state.note_usage(event)
-            return True
-        if isinstance(event, AssistantMessage):
-            state.buffer_assistant(event.content)
-            return True
-        return False
-
-    def _flush_batch(self, turn: _Turn, batch: list[str]) -> Iterator[LLMOut]:
-        """Emit one sentence batch unless the turn went stale while it was filling."""
-        if not batch:
-            return
-        if not self._can_release(turn):
-            logger.info("LLM generation cancelled (stale speculative turn)")
-            return
-        yield self._chunk(turn, text=" ".join(batch))
-
-    def _chunk(
-        self,
-        turn: _Turn,
-        *,
-        text: str = "",
-        tools: list[ResponseFunctionToolCall] | None = None,
-        language_code: Optional[str] = None,
-    ) -> LLMResponseChunk:
-        return LLMResponseChunk(
-            text=text,
-            language_code=language_code if language_code is not None else turn.language_code,
-            tools=tools or [],
-            runtime_config=turn.runtime_config,
-            response=turn.response,
-            turn_id=turn.turn_id,
-            turn_revision=turn.turn_revision,
-            speech_stopped_at_s=turn.speech_stopped_at_s,
-            cancel_generation=turn.gen,
-        )
-
-    def _record_items(self, state: _GenState, turn: _Turn, items: list[SupportedItem]) -> None:
-        """Append items to the chat the model reads next round and, for in-band
-        turns, to the default conversation.
-
-        ``state.active_chat`` is the per-response working copy: server-side tool
-        rounds re-serialise it, so it must see assistant text, function calls and
-        their outputs as they happen. Out-of-band turns stop there (their context
-        is a throwaway); in-band turns also persist to the default conversation
-        so a client ``function_call_output`` can pair with its call."""
-        for item in items:
-            recorded = state.active_chat.add_item(item) if state.active_chat is not None else item
-            if not is_out_of_band(turn.response):
-                recorded = turn.runtime_config.chat.add_item(item)
-            if recorded.id is not None:
-                state.recorded_item_ids.add(recorded.id)
-            if (
-                isinstance(recorded, (RealtimeConversationItemFunctionCall, RealtimeConversationItemFunctionCallOutput))
-                and recorded.call_id
-            ):
-                state.recorded_call_ids.add(recorded.call_id)
-
-    def _record_tool_call(self, state: _GenState, turn: _Turn, item: ResponseFunctionToolCall) -> Iterator[LLMOut]:
-        """Persist a tool call (and any assistant text seen so far) and announce it.
-
-        The function_call must already exist in the conversation by the time the
-        client returns its ``function_call_output``; otherwise a fast client
-        races ahead of the deferred end-of-turn write-back and the output is
-        rejected ("No function_call with call_id ... found"), which makes the
-        model re-issue the same tool call. The call lands in ``_pending_tool_calls``
-        (not serialized until its output pairs it), so eager recording is safe.
-
-        Tools the server runs itself are announced as :class:`ToolActivity`
-        (the client shows them, it does not execute them); everything else is
-        forwarded in a chunk for the client to run. A stale turn records nothing."""
-        state.tools.append(item)
-        fc_item = RealtimeConversationItemFunctionCall(
-            type="function_call",
-            name=item.name,
-            arguments=item.arguments,
-            call_id=item.call_id,
-            id=item.id,
-            status=item.status,
-        )
-        if not self._can_release(turn):
-            logger.info("LLM generation cancelled (stale speculative turn)")
-            return
-        # Flush assistant text accumulated before this call first (so history
-        # order matches what the client received), then persist the call —
-        # all before anything leaves for the client.
-        self._record_items(state, turn, [*state.pending, fc_item])
-        state.pending.clear()
-        if self._runs_server_side(item.name):
-            yield ToolActivity(
-                status="started",
-                call_id=item.call_id,
-                item_id=fc_item.id or "",
-                name=item.name,
-                arguments=item.arguments or "{}",
-                turn_id=turn.turn_id,
-                turn_revision=turn.turn_revision,
-                cancel_generation=turn.gen,
-            )
-            return
-        yield self._chunk(turn, tools=[item])
-
-    def _run_server_tools(
-        self,
-        calls: list[ResponseFunctionToolCall],
-        state: _GenState,
-        turn: _Turn,
-    ) -> Generator[LLMOut, None, bool]:
-        """Execute this round's server-side calls, append their outputs, report them.
-
-        Returns False when the turn was interrupted while tools were running; the
-        outputs are then dropped and the response ends without another model call."""
-        assert self.server_tools is not None
-
-        def interrupted() -> bool:
-            return self._is_interrupted(turn)
-
-        outputs = self.server_tools.run_many(calls, is_cancelled=interrupted)
-        if any(output is None for output in outputs) or interrupted():
-            logger.info("LLM generation cancelled while tools were running")
-            return False
-        for call, output in zip(calls, outputs, strict=True):
-            assert output is not None
-            output_item = RealtimeConversationItemFunctionCallOutput(
-                type="function_call_output",
-                call_id=call.call_id,
-                output=output,
-            )
-            self._record_items(state, turn, [output_item])
-            yield ToolActivity(
-                status="finished",
-                call_id=call.call_id,
-                item_id=output_item.id or "",
-                name=call.name,
-                arguments=call.arguments or "{}",
-                output=output,
-                turn_id=turn.turn_id,
-                turn_revision=turn.turn_revision,
-                cancel_generation=turn.gen,
-            )
-        return True
-
-    # ── consumption ─────────────────────────────────────────────────────────--
-
-    def _consume_streaming(
-        self,
-        events: Iterator[ProviderEvent],
-        state: _GenState,
-        turn: _Turn,
-    ) -> Generator[LLMOut, None, bool]:
-        cancelled = False
-        batcher = SentenceBatcher(self.stream_batch_sentences)
-
-        for event in events:
-            if self._is_interrupted(turn):
-                logger.info("LLM generation cancelled (interruption)")
-                cancelled = True
-                break
-
-            if self._fold_bookkeeping_event(event, state):
-                continue
-            if isinstance(event, ToolCall):
-                # Flush any pending spoken text before emitting the tool call.
-                pending = batcher.drain()
-                if pending:
-                    if not self._turn_output_allowed(turn.turn_id, turn.turn_revision):
-                        logger.info("LLM generation cancelled (stale speculative turn)")
-                        cancelled = True
-                        break
-                    yield from self._flush_batch(turn, pending)
-                yield from self._record_tool_call(state, turn, event.item)
-            elif isinstance(event, TextDelta):
-                if event.text.strip():
-                    self._note_spoken_token()
-                if not turn.wants_audio:
-                    # Text-only: forward verbatim. Keep every character (no
-                    # remove_unspeechable, which strips TTS-unfriendly symbols) and
-                    # don't sentence-split (sent_tokenize collapses newlines/markdown).
-                    state.clean_text += event.text
-                    if event.text:
-                        if not self._turn_output_allowed(turn.turn_id, turn.turn_revision):
-                            logger.info("LLM generation cancelled (stale speculative turn)")
-                            cancelled = True
-                            break
-                        yield self._chunk(turn, text=event.text)
-                    continue
-                filtered = self._spoken_text(turn, event.text)
-                state.clean_text += filtered
-                for ready in batcher.add(filtered):
-                    if not self._turn_output_allowed(turn.turn_id, turn.turn_revision):
-                        logger.info("LLM generation cancelled (stale speculative turn)")
-                        cancelled = True
-                        break
-                    yield from self._flush_batch(turn, ready)
-                if cancelled:
-                    break
-
-        if self._is_interrupted(turn):
-            cancelled = True
-        if not cancelled:
-            pending = batcher.drain()
-            if pending:
-                if self._generation_is_stale(turn.gen):
-                    logger.info("LLM generation cancelled (interruption)")
-                else:
-                    logger.debug(f"Clean text: {state.clean_text}")
-                    yield from self._flush_batch(turn, pending)
-            logger.info(f"Tools: {state.tools}")
-        return not cancelled and not self._is_interrupted(turn)
-
-    def _consume_nonstreaming(
-        self,
-        events: Iterator[ProviderEvent],
-        state: _GenState,
-        turn: _Turn,
-    ) -> Generator[LLMOut, None, bool]:
-        if self._is_interrupted(turn):
-            logger.info("LLM generation cancelled (interruption)")
-            return False
-        for event in events:
-            if self._fold_bookkeeping_event(event, state):
-                continue
-            if isinstance(event, ToolCall):
-                yield from self._record_tool_call(state, turn, event.item)
-            elif isinstance(event, TextDelta):
-                spoken = self._spoken_text(turn, event.text)
-                state.clean_text += spoken
-                out = spoken if not turn.wants_audio else spoken.strip()
-                if out and self._can_release(turn):
-                    yield self._chunk(turn, text=out)
-        logger.debug(f"Clean text: {state.clean_text}")
-        logger.info(f"Tools: {state.tools}")
-        return not self._is_interrupted(turn)
-
     def _round_kwargs(
         self,
         tool_round: int,
@@ -615,20 +272,12 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
             return {**optional_kwargs, "tool_choice": "none"}
         return optional_kwargs
 
-    def _split_tool_calls(
-        self, calls: list[ResponseFunctionToolCall]
-    ) -> tuple[list[ResponseFunctionToolCall], list[ResponseFunctionToolCall]]:
-        """Partition one round's tool calls into (server-side, client-side)."""
-        server_calls = [call for call in calls if self._runs_server_side(call.name)]
-        client_calls = [call for call in calls if not self._runs_server_side(call.name)]
-        return server_calls, client_calls
-
     def _pump_tool_rounds(
         self,
         active_chat: Chat,
-        turn: _Turn,
+        turn: Turn,
         optional_kwargs: dict[str, Any],
-        state: _GenState,
+        state: GenerationState,
         consumed_image_ids: set[str],
         serialize_fn: SerializeFn | None,
         request_fn: RequestFn | None,
@@ -644,6 +293,7 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
         """
         error_message: str | None = None
         generation_completed = False
+        delivery = ResponseDelivery(self.server_tools, self.stream_batch_sentences, self._note_spoken_token)
         research_started = time.monotonic()
         api_response: Any = None
         self._stream_turn = turn
@@ -671,7 +321,7 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
                     break
                 round_kwargs = self._round_kwargs(tool_round, research_started, optional_kwargs)
                 first_new_tool = len(state.tools)
-                consume = self._consume_streaming if self.stream else self._consume_nonstreaming
+                consume = delivery.consume_streaming if self.stream else delivery.consume_nonstreaming
                 for attempt in range(2):
                     api_response = (request_fn or self._request)(api_input, round_kwargs)
                     if api_response is None:
@@ -685,14 +335,14 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
                     except PlanningDetected:
                         self._close_response(api_response)
                         api_response = None
-                        if self._is_interrupted(turn):
+                        if turn.interrupted():
                             return False, None
                         # Never repeat a tool or an already spoken sentence.
-                        if state.clean_text or state.tools or state.pending:
+                        if state.saw_text or state.tools or state.pending:
                             return False, None
                         if attempt:
-                            if self._can_release(turn):
-                                yield self._chunk(turn, text="Could you say that another way?")
+                            if turn.can_release():
+                                yield turn.chunk(text="Could you say that another way?")
                             return False, None
                         logger.warning("Withheld planning from voice output. Retrying once for a direct answer.")
                         api_input = [
@@ -712,14 +362,14 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
                 api_response = None
                 if not generation_completed:
                     break
-                server_calls, client_calls = self._split_tool_calls(state.tools[first_new_tool:])
+                server_calls, client_calls = delivery.split_tool_calls(state.tools[first_new_tool:])
                 if server_calls:
                     logger.info(
                         "Tool round %d: running %s server-side",
                         tool_round + 1,
                         ", ".join(call.name for call in server_calls),
                     )
-                    generation_completed = yield from self._run_server_tools(server_calls, state, turn)
+                    generation_completed = yield from delivery.run_server_tools(server_calls, state, turn)
                     if not generation_completed:
                         break
                 # A client-side tool in the same round still has to
@@ -733,9 +383,9 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
             self._close_response(api_response)
         return generation_completed, error_message
 
-    def _timeout_apology(self, turn: _Turn) -> Iterator[LLMOut]:
+    def _timeout_apology(self, turn: Turn) -> Iterator[LLMOut]:
         """Canned fallback when the provider read times out (skipped when stale)."""
-        if not self._can_release(turn):
+        if not turn.can_release():
             return
         # Canned apology carries no language_code (mirrors the prior handlers).
         yield LLMResponseChunk(
@@ -748,34 +398,10 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
             cancel_generation=turn.gen,
         )
 
-    def _commit_history(
-        self,
-        original_chat: Chat,
-        state: _GenState,
-        turn: _Turn,
-        consumed_image_ids: set[str],
-        history_commit_fn: Callable[[], None] | None,
-    ) -> None:
-        """Write trailing items back to the default conversation (raises on failure)."""
-        # Out-of-band responses emit output and usage but never write back to the
-        # default conversation (their context was a throwaway chat).
-        if is_out_of_band(turn.response):
-            return
-        # Tool calls (and any assistant text preceding them) were already
-        # written eagerly in _record_tool_call; only trailing items remain.
-        for item in state.pending:
-            recorded = original_chat.add_item(item)
-            if recorded.id is not None:
-                state.recorded_item_ids.add(recorded.id)
-        original_chat.strip_images(consumed_image_ids)
-        if history_commit_fn is not None:
-            history_commit_fn()
-        original_chat.trim_if_needed(self.compactor)
-
     def _finish_turn(
         self,
-        state: _GenState,
-        turn: _Turn,
+        state: GenerationState,
+        turn: Turn,
         history_committed: bool,
         error_message: str | None,
     ) -> Iterator[LLMOut]:
@@ -800,7 +426,7 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
         self,
         active_chat: Chat,
         original_chat: Chat,
-        turn: _Turn,
+        turn: Turn,
         optional_kwargs: dict[str, Any],
         *,
         serialize_fn: SerializeFn | None = None,
@@ -809,8 +435,8 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
         transactional_user_message_id: str | None = None,
         history_commit_fn: Callable[[], None] | None = None,
     ) -> Generator[LLMOut, None, bool]:
-        state = _GenState(active_chat=active_chat)
-        tx = _GenerationTx(original_chat, transactional_user_message_id)
+        state = GenerationState(active_chat=active_chat)
+        tx = GenerationTransaction(original_chat, transactional_user_message_id)
         consumed_image_ids: set[str] = set()
         error_message: str | None = None
         generation_completed = False
@@ -842,10 +468,9 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
                 if error_message is None:
                     error_message = f"Language model generation failed: {exc}"
 
-            if error_message is None and generation_completed and not self._is_interrupted(turn):
+            if error_message is None and generation_completed and not turn.interrupted():
                 try:
-                    self._commit_history(original_chat, state, turn, consumed_image_ids, history_commit_fn)
-                    tx.committed = True
+                    tx.commit(self.compactor, state, turn, consumed_image_ids, history_commit_fn)
                 except Exception as exc:
                     logger.exception("LLM history commit failed; rolling back the current response")
                     error_message = f"Language model history commit failed: {exc}"
@@ -937,7 +562,9 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
         # the websocket router. Mitigations: request_timeout_s / ReadTimeout.
         gen = self.cancel_scope.generation if self.cancel_scope else None
 
-        turn = _Turn(
+        turn = Turn(
+            cancel_scope=self.cancel_scope,
+            tracker=self.speculative_turns,
             language_code=language_code,
             gen=gen,
             runtime_config=runtime_config,

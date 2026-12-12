@@ -155,7 +155,7 @@ extension LiveVoiceBackend {
             // A response can be finished server-side while its audio is still
             // queued on this Mac. Stop that queue at confirmed user speech,
             // without waiting for the user's transcription to finish.
-            if json["interrupt_response"] as? Bool == true, audio.isPlaying {
+            if json[VoiceTurnAdmission.onsetInterrupt] as? Bool == true, audio.isPlaying {
                 audio.clearPlayback()
             }
             let responseActive = !activeResponseId.isEmpty
@@ -176,8 +176,8 @@ extension LiveVoiceBackend {
             else { return }
             audio.playListeningCue(buffer)
 
-        case "input_audio_buffer.turn_admitted":
-            if let admission = parseTurnAdmission(json) {
+        case VoiceTurnAdmission.event:
+            if let admission = VoiceTurnAdmission.decode(json) {
                 handleTurnAdmission(admission)
             }
 
@@ -290,7 +290,7 @@ extension LiveVoiceBackend {
 
         case "error":
             // Transport close is fatal; server events like turn_ignored are not.
-            if let error = json["error"] as? [String: Any], VoiceServerError.kind(error) == "turn_ignored" {
+            if let error = json["error"] as? [String: Any], VoiceServerError.kind(error) == VoiceTurnAdmission.ignoredError {
                 releaseHeldContext()
                 onTurnDropped?()
                 if !closed, !audio.isPlaying, activeResponseId.isEmpty {
@@ -332,13 +332,6 @@ extension LiveVoiceBackend {
         // for the speaker queue to drain before showing what Luna is saying.
         if !spoken.isEmpty { onSpoken?(spoken) }
         onAgentDone?()
-    }
-
-    func parseTurnAdmission(_ json: [String: Any]) -> VoiceTurnAdmission? {
-        guard let id = json["admission_id"] as? String, !id.isEmpty else { return nil }
-        let itemID = json["item_id"] as? String ?? ""
-        let interrupts = json["interrupt_output"] as? Bool ?? true
-        return VoiceTurnAdmission(id: id, itemID: itemID, interruptsOutput: interrupts)
     }
 
     func handleTurnAdmission(_ admission: VoiceTurnAdmission) {

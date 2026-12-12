@@ -1,7 +1,8 @@
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import type { Effect, Job, ShortResult, Step, StepWorld, UserText, VoiceState, WorkId } from "./voice.ts";
+import type { Effect, Job, ShortResult, Step, StepWorld, UserText, VoiceState, WorkId } from "./voice-core.ts";
 import { DEFAULT_EFFORT, type ThinkingEffort } from "./child.ts";
-import { RESULT_MAX, strip } from "./voice.ts";
+import { RESULT_MAX } from "./voice-core.ts";
+import { strip } from "./voice-face.ts";
 import { handoffHistoryTurn, workHistoryTurn } from "./history.ts";
 
 function keep(state: VoiceState, effects: Effect[] = []): Step {

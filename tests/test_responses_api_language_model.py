@@ -370,7 +370,7 @@ def test_responses_api_timing_logs_only_text_chunks():
 
 def test_setup_reads_openrouter_api_key(monkeypatch):
     captured = {}
-    monkeypatch.setenv("OPENROUTER_API_KEY", "secret-from-environment")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-env-key")
 
     class FakeOpenAI:
         def __init__(self, *, api_key, base_url):
@@ -384,7 +384,7 @@ def test_setup_reads_openrouter_api_key(monkeypatch):
     handler.setup(api_key=None, compact_history=False)
 
     assert captured == {
-        "api_key": "secret-from-environment",
+        "api_key": "test-env-key",
         "base_url": "https://openrouter.ai/api/v1",
     }
 
@@ -397,7 +397,7 @@ def test_setup_points_the_client_at_a_configured_base_url(monkeypatch):
         def __init__(self, *, api_key, base_url):
             captured["base_url"] = base_url
 
-    monkeypatch.setenv("OPENROUTER_API_KEY", "secret-from-environment")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-env-key")
     monkeypatch.setattr(base_openai_compatible_language_model, "OpenAI", FakeOpenAI)
     monkeypatch.setattr(ResponsesApiModelHandler, "warmup", lambda self: None)
 

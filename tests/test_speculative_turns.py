@@ -407,13 +407,10 @@ def _vad_handler_for_iterator(iterator: _StaticVADIterator) -> VADHandler:
     handler._current_turn_id = None
     handler._current_turn_revision = None
     handler._speculative_audio_prefix = None
-    handler._speculative_raw_audio_prefix = None
     handler._speculative_active_speech_ms = 0.0
-    handler._last_final_wall_time = None
     handler._last_final_audio_ms = None
     handler._pending_reopen_candidate = None
     handler.short_segment_merge_ms = 0
-    handler._pending_short_segment = None
     return handler
 
 
@@ -818,7 +815,7 @@ def test_vad_does_not_hold_sub_floor_fragments():
     outputs = list(handler.process(_audio_bytes()))
 
     assert outputs == []
-    assert handler._pending_short_segment is None
+    assert handler.segments.pending is None
     assert handler.text_output_queue.empty()
 
 
@@ -843,7 +840,7 @@ def test_vad_idle_greeting_below_barge_in_bar_is_still_a_turn():
     assert len(outputs) == 1
     started = handler.text_output_queue.get_nowait()
     assert isinstance(started, SpeechStartedEvent)
-    assert handler._pending_short_segment is None
+    assert handler.segments.pending is None
 
 
 def test_vad_idle_448ms_greeting_is_still_a_turn():
@@ -867,7 +864,7 @@ def test_vad_idle_448ms_greeting_is_still_a_turn():
     assert len(outputs) == 1
     started = handler.text_output_queue.get_nowait()
     assert isinstance(started, SpeechStartedEvent)
-    assert handler._pending_short_segment is None
+    assert handler.segments.pending is None
 
 
 def test_vad_idle_tv_burst_below_idle_floor_is_not_a_turn():
@@ -910,7 +907,7 @@ def test_vad_keeps_barge_in_bar_while_assistant_is_talking():
     outputs = list(handler.process(_audio_bytes()))
 
     assert outputs == []
-    assert handler._pending_short_segment is not None
+    assert handler.segments.pending is not None
     assert handler.text_output_queue.empty()
 
 
@@ -928,7 +925,7 @@ def test_vad_stitches_adjacent_short_segments_before_discarding():
 
     assert list(handler.process(_audio_bytes())) == []
     assert handler.text_output_queue.empty()
-    assert handler._pending_short_segment is not None
+    assert handler.segments.pending is not None
 
     handler.iterator = _StaticVADIterator(
         triggered=False,
@@ -944,7 +941,7 @@ def test_vad_stitches_adjacent_short_segments_before_discarding():
     assert isinstance(started, SpeechStartedEvent)
     assert started.interrupt_response is True
     assert isinstance(stopped, SpeechStoppedEvent)
-    assert handler._pending_short_segment is None
+    assert handler.segments.pending is None
 
 
 def test_vad_pending_short_segment_contributes_to_early_speech_start():
@@ -989,7 +986,7 @@ def test_vad_pending_short_segment_does_not_start_on_sub_floor_current_fragment(
     handler.short_segment_merge_ms = 384
 
     assert list(handler.process(_audio_bytes())) == []
-    assert handler._pending_short_segment is not None
+    assert handler.segments.pending is not None
 
     # Pending holds 288ms active speech; the live fragment has only 96ms,
     # below the noise floor, so the combined 384ms must not start speech.
@@ -1019,8 +1016,8 @@ def test_vad_stitching_preserves_silence_gap_between_segments():
     handler.short_segment_merge_ms = 384
 
     assert list(handler.process(_audio_bytes())) == []
-    assert handler._pending_short_segment is not None
-    assert handler._pending_short_segment.end_ms == 32
+    assert handler.segments.pending is not None
+    assert handler.segments.pending.end_ms == 32
 
     # Advance the audio clock so the second segment starts 32ms after the
     # pending one ends; the stitched audio must include that silent gap.

@@ -381,8 +381,10 @@ def create_app(
         unit.session = SessionState(transport=transport)
         return unit
 
-    def _models_ready() -> bool:
-        return unit.ready_gate.ready
+    def _startup_status() -> str:
+        if unit.ready_gate.failed:
+            return "failed"
+        return "ok" if unit.ready_gate.ready else "starting"
 
     def _server_tools_enabled() -> bool:
         # The LLM handler owns a ServerToolExecutor once it is set up, and runs
@@ -392,10 +394,10 @@ def create_app(
 
     @app.get("/health")
     def health() -> dict[str, Any]:
-        ready = _models_ready()
+        status = _startup_status()
         return {
-            "status": "ok" if ready else "starting",
-            "ready": ready,
+            "status": status,
+            "ready": status == "ok",
             "server_tools": _server_tools_enabled(),
             **source_snapshot.describe(),
         }
@@ -403,7 +405,17 @@ def create_app(
     @app.websocket("/v1/realtime")
     async def realtime_endpoint(ws: WebSocket) -> None:
         await ws.accept()
-        if not _models_ready():
+        status = _startup_status()
+        if status != "ok":
+            if status == "failed":
+                await send_ws_event(
+                    ws,
+                    build_error_event(
+                        "Voice backend setup failed. Check the server log.", error_type="server_setup_failed"
+                    ),
+                )
+                await ws.close(code=1011, reason="Setup failed")
+                return
             await send_ws_event(
                 ws,
                 build_error_event(

@@ -2,6 +2,8 @@
 
 Read `CLAUDE.md` before changing anything. It is the single source of truth for layout, commands, architecture, and constraints in this repo; `README.md` covers install, run, and env vars.
 
+Use the [feature map](docs/agents/feature-map.md) to find code and focused tests.
+
 The rules most likely to bite:
 
 - If `:8766/health` reports `foreign`, stop: that may be another active session. Do not run `./run-browser.sh --reuse-running`, this checkout's Voice.app, or `/voice`.

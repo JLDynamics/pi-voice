@@ -168,17 +168,22 @@ For a local transcript and estimated timing, see [conversation analysis](scripts
 
 ## Development
 
+Start with the [feature map](docs/agents/feature-map.md), [turn-taking diagram](docs/architecture/turn-taking.md) and [synthetic voice benchmark](benchmarks/README.md).
+
 ```bash
 uv run ruff check src tests .cursor/skills
 uv run ruff format --check src tests .cursor/skills
 uv run mypy src
 uv run pytest -q
 node --test 'pi-voice/src/*.test.ts'
+(cd pi-voice && npm ci --ignore-scripts && npm run typecheck)
+bash macos/Voice/scripts/typecheck.sh
 bash macos/Voice/scripts/test.sh
+python3 scripts/check_privacy.py
 uv run python scripts/verify-voice.py --research   # live bash/curl research, services must be up
 ```
 
-CI runs on macOS (Python lint, format, types, tests; Swift runtime tests; Pi extension tests), builds the Python package, and performs an installation smoke test. Publishing is handled by `.github/workflows/publish.yml` for `v*` tags.
+CI checks incoming commits for private artifacts and credential patterns. On macOS it runs Python checks, Swift and TypeScript typechecks and tests, package builds and an installation smoke test. Publishing uses `.github/workflows/publish.yml` for `v*` tags.
 
 ### Contributing via pull requests
 

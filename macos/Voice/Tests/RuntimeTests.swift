@@ -14,6 +14,9 @@ struct RuntimeTests {
         let root = "/Users/me/chatbot"
         let voiceHealth: [String: Any] = ["ready": true, "server_tools": true, "fingerprint": "abc", "stale": false, "source": root]
         check(LocalServiceStarter.voiceStatus(code: 200, json: voiceHealth, root: root) == .ready)
+        let failed = voiceHealth.merging(["ready": false, "status": "failed"]) { $1 }
+        check(LocalServiceStarter.voiceStatus(code: 200, json: failed, root: root) == .failed)
+        check(LocalServiceStarter.voiceStatus(code: 200, json: failed, root: "/different") == .stale)
         check(LocalServiceStarter.voiceStatus(code: 200, json: voiceHealth.merging(["ready": false]) { $1 }, root: root) == .starting)
         check(LocalServiceStarter.voiceStatus(code: 200, json: voiceHealth.merging(["ready": false, "server_tools": false]) { $1 }, root: root) == .starting)
         check(LocalServiceStarter.voiceStatus(code: 200, json: voiceHealth.merging(["stale": true]) { $1 }, root: root) == .stale)
@@ -511,6 +514,19 @@ struct RuntimeTests {
             return
         }
 
+        guard let realtime = json["realtime"] as? [String: Any],
+              let event = realtime["admission"] as? [String: Any],
+              let admission = VoiceTurnAdmission.decode(event) else {
+            check(false, "Missing or invalid turn admission")
+            return
+        }
+        check(realtime["onsetInterrupt"] as? String == VoiceTurnAdmission.onsetInterrupt)
+        check(realtime["ignoredError"] as? String == VoiceTurnAdmission.ignoredError)
+        check(event["type"] as? String == VoiceTurnAdmission.event)
+        check(event["admission_id"] as? String == admission.id)
+        check(event["item_id"] as? String == admission.itemID)
+        check(!admission.interruptsOutput)
+        check(VoiceTurnAdmission.decode([:]) == nil)
         let cue = json["listeningCue"] as? [String: Any]
         check(cue?["option"] as? String == ListeningCue.option)
         check(cue?["type"] as? String == ListeningCue.event)

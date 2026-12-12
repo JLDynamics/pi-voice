@@ -124,6 +124,18 @@
       {"state": "error", "message": "Microphone unavailable"}
     ]
   },
+  "realtime": {
+    "_doc": "Custom turn fields on the backend WebSocket. The example is decoded in Swift and validated against the serialized Python event.",
+    "onsetInterrupt": "interrupt_response",
+    "ignoredError": "turn_ignored",
+    "admission": {
+      "type": "input_audio_buffer.turn_admitted",
+      "event_id": "event_example",
+      "admission_id": "turn_1:0:item_example",
+      "item_id": "item_example",
+      "interrupt_output": false
+    }
+  },
   "listeningCue": {
     "_doc": "Optional Realtime session flag and server event. Audio is base64 mono 24 kHz PCM16. No response or history item.",
     "option": "listening_cues",

@@ -64,6 +64,7 @@ from chatbot.pipeline.messages import GenerateResponseRequest
 from chatbot.pipeline.queue_types import TextPromptItem
 from chatbot.pipeline.speculative_turns import SpeculativeTurnTracker
 from chatbot.pipeline.turn_admission import TurnAdmission, TurnAdmissionSink
+from chatbot.pipeline.turn_trace import trace
 from chatbot.utils.utils import generate_id
 
 logger = logging.getLogger(__name__)
@@ -470,6 +471,7 @@ class RealtimeService:
         if interrupt_output and st.in_response:
             admitted.extend(self.response.finish_response(conn_id, status="cancelled", reason="turn_detected"))
         if self._remember_admission(st, admission_id):
+            trace(event.turn_id, event.turn_revision, "admit")
             admitted.append(
                 InputAudioBufferTurnAdmittedEvent(
                     event_id=generate_id("event"),
@@ -502,7 +504,7 @@ class RealtimeService:
             return []
         st.last_cue_turn = event.turn_id
         st.next_cue_at = now + 45
-        logger.info("Listening cue issued for turn=%s rev=%s", event.turn_id, event.turn_revision)
+        trace(event.turn_id, event.turn_revision, "cue")
         return [ListeningAudioEvent(event_id=self._next_event_id(), audio=event.audio)]
 
     def _on_transcription_completed(self, conn_id: str, event: TranscriptionCompletedEvent) -> list[ServerEvent]:

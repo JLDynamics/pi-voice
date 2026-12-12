@@ -97,6 +97,17 @@ enum VoiceSpeechStartPolicy {
 }
 
 struct VoiceTurnAdmission: Hashable {
+    static let event = "input_audio_buffer.turn_admitted"
+    static let onsetInterrupt = "interrupt_response"
+    static let ignoredError = "turn_ignored"
+
+    static func decode(_ json: [String: Any]) -> VoiceTurnAdmission? {
+        guard let id = json["admission_id"] as? String, !id.isEmpty else { return nil }
+        let itemID = json["item_id"] as? String ?? ""
+        let interrupts = json["interrupt_output"] as? Bool ?? true
+        return VoiceTurnAdmission(id: id, itemID: itemID, interruptsOutput: interrupts)
+    }
+
     let id: String
     let itemID: String
     let interruptsOutput: Bool

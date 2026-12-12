@@ -235,6 +235,13 @@ def cmd_launch(args: argparse.Namespace) -> None:
         health = http_json(f"http://127.0.0.1:{port}/health")
         if health and health.get("ready"):
             break
+        # A failed setup thread cannot become ready, even if HTTP stays alive.
+        log = run / "logs/server.log"
+        if health and health.get("status") == "failed":
+            startup = log.read_bytes() if log.exists() else b""
+            if b"openai.NotFoundError:" in startup:
+                die(f"configured model unavailable (404); see {log}, then run pv.py cleanup")
+            die(f"handler setup failed; see {log}, then run pv.py cleanup")
         time.sleep(1)
     else:
         die(f"backend not ready after {args.timeout}s; run `pv.py doctor`, then `pv.py cleanup`")

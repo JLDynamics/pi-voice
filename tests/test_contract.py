@@ -130,3 +130,19 @@ def test_listening_cue_is_an_opt_in_non_response_event(monkeypatch):
     )
     assert service.handle_session_update(conn, update) is None
     assert service._state(conn).listening_cues
+
+
+def test_realtime_turn_wire_matches_swift_fixture():
+    from chatbot.api.openai_realtime.service import InputAudioBufferTurnAdmittedEvent, RealtimeService
+    from chatbot.pipeline.events import SpeechStartedEvent, SpeechStoppedEvent
+
+    spec = _load_contract()["realtime"]
+    sample = spec["admission"]
+    event = InputAudioBufferTurnAdmittedEvent(**{k: v for k, v in sample.items() if k != "type"})
+    assert event.model_dump() == sample
+    service = RealtimeService()
+    conn = service.register()
+    started = service.dispatch_pipeline_event(conn, SpeechStartedEvent(interrupt_response=True))
+    assert started[-1].model_dump()[spec["onsetInterrupt"]] is True
+    stopped = service.dispatch_pipeline_event(conn, SpeechStoppedEvent(speaker_rejected=True))
+    assert stopped[-1].error.type == spec["ignoredError"]

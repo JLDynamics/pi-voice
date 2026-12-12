@@ -6,7 +6,13 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DOCS = [ROOT / "CLAUDE.md", *sorted((ROOT / "docs" / "architecture").glob("*.md"))]
+DOCS = [
+    ROOT / "CLAUDE.md",
+    ROOT / "AGENTS.md",
+    ROOT / "benchmarks/README.md",
+    *sorted((ROOT / "docs" / "architecture").glob("*.md")),
+    *sorted((ROOT / "docs" / "agents").glob("*.md")),
+]
 SKIP_DIRS = {".git", ".venv", "node_modules", ".build", "build", "__pycache__", ".agy-staff"}
 CLAUDE_MD_BUDGET = 10 * 1024
 # Backend docs name modules relative to the package root.

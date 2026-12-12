@@ -4,11 +4,14 @@ import logging
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FuturesTimeout
-from dataclasses import dataclass
+from functools import cached_property
 from queue import Queue
 from threading import Event
 from typing import TYPE_CHECKING, Any, TypeAlias
+
+from chatbot.pipeline.turn_trace import trace
+from chatbot.VAD.endpoint_timing import Endpoints
+from chatbot.VAD.speech_segments import MIN_FRAGMENT_MS, SpeechSegments
 
 if TYPE_CHECKING:
     import torch
@@ -30,35 +33,12 @@ logger = logging.getLogger(__name__)
 VADInput: TypeAlias = bytes | tuple[bytes, RuntimeConfig]
 
 
-@dataclass
-class _PendingShortSegment:
-    audio: np.ndarray
-    active_ms: float
-    start_ms: int
-    end_ms: int
-    speaker_audio: np.ndarray | None = None
-
-
-# Fragments with less active speech than this are treated as noise and never
-# held for stitching, so sub-threshold bursts cannot sum past min_speech_ms
-# and fire a false barge-in.
-_SHORT_SEGMENT_MIN_FRAGMENT_MS = 100
-# min_speech_ms (384 in the Mac launcher) blocks echo barge-in. Applying that
-# same bar to an idle greeting dropped real turns: Silero reported ~550ms of
-# active speech inside a padded ~2.4s segment, then the merge window expired
-# and the utterance was discarded. Idle turns use this lower floor; barge-in
-# still requires min_speech_ms before it cancels the assistant.
-# 280ms let a TV blip start a turn (live log: active=288ms, min=280ms). 400ms
-# still accepts a ~544ms "hello" and the 448ms greeting that 480ms dropped.
-_IDLE_TURN_MIN_SPEECH_MS = 400
-
-
 class VADHandler(BaseHandler[VADIn, VADOut]):
     """Voice activity detection for a full-duplex speech pipeline.
 
     Incoming audio is always inspected: ``should_listen`` is kept set so the
     user can barge in while the assistant is speaking. Echo suppression is
-    therefore the client's job (browser AEC) plus Silero's speech threshold;
+    therefore the Mac client's job (voice processing) plus Silero's speech threshold;
     this handler does not mute the mic when TTS is playing.
     """
 
@@ -110,11 +90,6 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
         self.reopen_complete_window_ms = reopen_complete_window_ms
         self.reopen_complete_min_speech_ms = reopen_complete_min_speech_ms
         self.reopen_require_complete = reopen_require_complete
-        # Smart Turn verdict per soft-ended (turn_id, revision): (complete, probability).
-        # Drives the post-complete noise gate: trailing audio after a complete
-        # turn must qualify as a new utterance, and a confident-incomplete
-        # reopen must not supersede a confident-complete turn.
-        self._smart_turn_complete: dict[tuple[str, int], tuple[bool, float]] = {}
         self.min_speech_continuation_ms = self._resolve_min_speech_continuation_ms(
             self.min_speech_ms,
             min_speech_continuation_ms,
@@ -183,12 +158,17 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
         self._current_turn_id: str | None = None
         self._current_turn_revision: int | None = None
         self._speculative_audio_prefix: np.ndarray | None = None
-        self._speculative_raw_audio_prefix: np.ndarray | None = None
         self._speculative_active_speech_ms: float = 0.0
-        self._last_final_wall_time: float | None = None
         self._last_final_audio_ms: int | None = None
         self._pending_reopen_candidate: tuple[str, int, int] | None = None
-        self._pending_short_segment: _PendingShortSegment | None = None
+
+    @cached_property
+    def segments(self) -> SpeechSegments:
+        return SpeechSegments(self.sample_rate, self.short_segment_merge_ms)
+
+    @cached_property
+    def endpoints(self) -> Endpoints:
+        return Endpoints()
 
     @property
     def _audio_ms(self) -> int:
@@ -228,14 +208,12 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
 
     def _start_new_turn(self) -> tuple[str, int]:
         self._cancel_pending_reopen()
-        self._smart_turn_records().clear()
+        self.endpoints.records.clear()
         self._turn_counter += 1
         self._current_turn_id = f"turn_{self._turn_counter}"
         self._current_turn_revision = 0
         self._speculative_audio_prefix = None
-        self._speculative_raw_audio_prefix = None
         self._speculative_active_speech_ms = 0.0
-        self._last_final_wall_time = None
         self._last_final_audio_ms = None
         self.speculative_turns.observe(self._current_turn_id, self._current_turn_revision)
         return self._current_turn_id, self._current_turn_revision
@@ -272,7 +250,7 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
             return min_speech_ms
         return min(
             min_speech_ms,
-            max(_SHORT_SEGMENT_MIN_FRAGMENT_MS, min_speech_continuation_ms),
+            max(MIN_FRAGMENT_MS, min_speech_continuation_ms),
         )
 
     def _active_speech_min_ms(self, start_ms: int) -> float:
@@ -289,21 +267,15 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
             # resurrect one that just ended.
             override_ms = int(getattr(self, "reopen_complete_min_speech_ms", 0) or 0)
             if override_ms > 0:
-                return max(_SHORT_SEGMENT_MIN_FRAGMENT_MS, override_ms)
+                return max(MIN_FRAGMENT_MS, override_ms)
         playing = getattr(self, "response_playing", None)
         # Tests that omit response_playing keep the historical min_speech_ms bar.
         # Production always passes the Event: idle greetings use a lower floor;
         # echo while the assistant is talking still needs min_speech_ms.
         if playing is None or playing.is_set():
             return self.min_speech_ms
-        return min(int(self.min_speech_ms), _IDLE_TURN_MIN_SPEECH_MS)
-
-    def _smart_turn_records(self) -> dict[tuple[str, int], tuple[bool, float]]:
-        records = getattr(self, "_smart_turn_complete", None)
-        if records is None:
-            records = {}
-            self._smart_turn_complete = records
-        return records
+        # Preserve short idle greetings without lowering the bar during playback.
+        return min(int(self.min_speech_ms), 400)
 
     def _reopening_completed_turn(self) -> bool:
         """Whether the turn a reopen would extend has a Smart Turn complete endpoint.
@@ -313,66 +285,13 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
         complete again, so one noise blip cannot launder the next one back
         onto the weak hysteresis path.
         """
-        return self._latest_complete_endpoint(self._current_turn_id, self._current_turn_revision) is not None
-
-    def _latest_complete_endpoint(
-        self,
-        turn_id: str | None,
-        at_or_below_rev: int | None,
-    ) -> tuple[int, float] | None:
-        if turn_id is None or at_or_below_rev is None:
-            return None
-        best: tuple[int, float] | None = None
-        for (recorded_turn, recorded_rev), (complete, probability) in self._smart_turn_records().items():
-            if recorded_turn != turn_id or recorded_rev > at_or_below_rev or not complete:
-                continue
-            if best is None or recorded_rev > best[0]:
-                best = (recorded_rev, probability)
-        return best
+        return self.endpoints.latest_complete(self._current_turn_id, self._current_turn_revision) is not None
 
     def _post_complete_reopen_window_ms(self) -> int:
         configured = int(getattr(self, "reopen_complete_window_ms", -1))
         if configured < 0:
             return int(self.speculative_reopen_ms)
         return configured
-
-    def _should_suppress_reopen_emission(
-        self,
-        turn_id: str | None,
-        turn_revision: int | None,
-    ) -> bool:
-        """Whether a reopened revision must not supersede a complete turn.
-
-        When the soft-ended base turn scored Smart Turn complete and the
-        reopened audio scores incomplete, emitting it would re-transcribe the
-        whole turn over noise and replace the committed transcript with a
-        worse one. The audio stays in the turn prefix (so a genuine
-        continuation that completes later still carries it) but nothing is
-        sent to STT. Fail-open: without Smart Turn, or when it errors, emit
-        exactly as before.
-        """
-        if not getattr(self, "reopen_require_complete", False):
-            return False
-        if turn_id is None or turn_revision is None or turn_revision <= 0:
-            return False
-        base = self._latest_complete_endpoint(turn_id, turn_revision - 1)
-        if base is None:
-            return False
-        reopened = self._smart_turn_records().get((turn_id, turn_revision))
-        if reopened is None or reopened[0]:
-            return False
-        base_rev, base_p = base
-        logger.info(
-            "VAD: suppressing reopen emission for turn=%s rev=%s "
-            "(turn scored complete at rev=%s p=%.3f; reopened audio scores incomplete p=%.3f); "
-            "audio retained, nothing sent to STT",
-            turn_id,
-            turn_revision,
-            base_rev,
-            base_p,
-            reopened[1],
-        )
-        return True
 
     def _should_reopen_current_turn(self, audio_start_ms: int) -> bool:
         if self._current_turn_id is None or self._current_turn_revision is None or self._last_final_audio_ms is None:
@@ -504,115 +423,8 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
             return current_segment
         return np.concatenate((self._speculative_audio_prefix, current_segment))
 
-    def _combined_raw_turn_audio(self, current_segment: np.ndarray) -> np.ndarray:
-        if self._speculative_raw_audio_prefix is None:
-            return current_segment.copy()
-        return np.concatenate((self._speculative_raw_audio_prefix, current_segment))
-
     def _combined_turn_active_speech_ms(self, fragment_ms: float) -> float:
         return float(getattr(self, "_speculative_active_speech_ms", 0.0) or 0.0) + fragment_ms
-
-    def _short_segment_merge_window_ms(self) -> int:
-        return int(getattr(self, "short_segment_merge_ms", 0))
-
-    def _segment_duration_ms(self, segment: np.ndarray) -> float:
-        return len(segment) / self.sample_rate * 1000
-
-    def _segment_start_ms(self, segment: np.ndarray, end_ms: int) -> int:
-        return max(0, end_ms - int(self._segment_duration_ms(segment)))
-
-    def _short_segment_gap_ms(self, start_ms: int) -> float:
-        if self._pending_short_segment is None:
-            return float("inf")
-        return max(0, start_ms - self._pending_short_segment.end_ms)
-
-    def _can_merge_pending_short_segment(self, start_ms: int) -> bool:
-        return (
-            self._pending_short_segment is not None
-            and self._short_segment_merge_window_ms() > 0
-            and self._short_segment_gap_ms(start_ms) <= self._short_segment_merge_window_ms()
-        )
-
-    def _effective_active_speech_for_start(self, start_ms: int, active_ms: float) -> tuple[int, float]:
-        # A live fragment below the noise floor never counts the held segment
-        # toward the speech-start threshold, mirroring the finalization path.
-        if active_ms < _SHORT_SEGMENT_MIN_FRAGMENT_MS:
-            return start_ms, active_ms
-        if not self._can_merge_pending_short_segment(start_ms):
-            return start_ms, active_ms
-        assert self._pending_short_segment is not None
-        return self._pending_short_segment.start_ms, self._pending_short_segment.active_ms + active_ms
-
-    def _merge_pending_short_segment(
-        self,
-        segment: np.ndarray,
-        active_ms: float,
-        end_ms: int,
-    ) -> tuple[np.ndarray, float, int, bool]:
-        start_ms = self._segment_start_ms(segment, end_ms)
-        if not self._can_merge_pending_short_segment(start_ms):
-            self._discard_expired_pending_short_segment(start_ms)
-            return segment, active_ms, start_ms, False
-
-        pending = self._pending_short_segment
-        assert pending is not None
-        # Reinsert the silence between the two segments so the stitched audio
-        # keeps its acoustic gap and its length matches the audio-clock span.
-        gap_samples = int(self._short_segment_gap_ms(start_ms) * self.sample_rate / 1000)
-        self._pending_short_segment = None
-        if self.speaker_gate and pending.speaker_audio is not None:
-            self.speaker_gate.prepend(pending.speaker_audio)
-        parts = [pending.audio]
-        if gap_samples > 0:
-            parts.append(np.zeros(gap_samples, dtype=segment.dtype))
-        parts.append(segment)
-        merged = np.concatenate(parts)
-        return merged, pending.active_ms + active_ms, pending.start_ms, True
-
-    def _hold_short_segment(
-        self,
-        segment: np.ndarray,
-        active_ms: float,
-        start_ms: int,
-        end_ms: int,
-        active_min_ms: float | None = None,
-    ) -> None:
-        self._pending_short_segment = _PendingShortSegment(
-            audio=segment,
-            active_ms=active_ms,
-            start_ms=start_ms,
-            end_ms=end_ms,
-            speaker_audio=self.speaker_gate.take_audio() if self.speaker_gate else None,
-        )
-        logger.info(
-            "VAD: holding short segment=%.0fms active=%.0fms (active_min=%sms, merge_max=%sms)",
-            self._segment_duration_ms(segment),
-            active_ms,
-            self.min_speech_ms if active_min_ms is None else active_min_ms,
-            self._short_segment_merge_window_ms(),
-        )
-
-    def _discard_pending_short_segment(self, reason: str = "expired") -> None:
-        pending = self._pending_short_segment
-        if pending is None:
-            return
-        self._pending_short_segment = None
-        logger.info(
-            "VAD: discarding held short segment=%.0fms active=%.0fms (%s, active_min=%sms)",
-            self._segment_duration_ms(pending.audio),
-            pending.active_ms,
-            reason,
-            self.min_speech_ms,
-        )
-
-    def _discard_expired_pending_short_segment(self, next_start_ms: int | None = None) -> None:
-        pending = self._pending_short_segment
-        if pending is None or self._short_segment_merge_window_ms() <= 0:
-            return
-        reference_ms = self._audio_ms if next_start_ms is None else next_start_ms
-        gap_ms = max(0, reference_ms - pending.end_ms)
-        if gap_ms > self._short_segment_merge_window_ms():
-            self._discard_pending_short_segment("merge window elapsed")
 
     def before_emit_output(self, output: VADOut) -> None:
         if isinstance(output, VADAudio):
@@ -662,55 +474,17 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
         turn_id: str | None = None,
         turn_revision: int | None = None,
     ) -> tuple[int, int]:
-        """Return the response grace and pre-processing delay for this endpoint.
-
-        When the soft-ended turn identity is given, the verdict is also
-        recorded for the post-complete noise gate. Failures record nothing,
-        so the gate fails open toward emitting (historical behavior).
-        """
-        analyzer = getattr(self, "smart_turn_analyzer", None)
-        if analyzer is None:
-            return self.speculative_reopen_ms, 0
-
-        try:
-            pool = getattr(self, "_smart_turn_pool", None)
-            if pool is None:
-                result = analyzer.predict(audio, sample_rate=self.sample_rate)
-            else:
-                future = pool.submit(analyzer.predict, audio, sample_rate=self.sample_rate)
-                # Bound how long the VAD thread waits so incoming chunks keep moving.
-                result = future.result(timeout=min(0.08, max(0.01, self.smart_turn_max_wait_ms / 1000.0)))
-        except FuturesTimeout:
-            logger.warning("Smart Turn still running; using the default speculative reopen grace")
-            return self.speculative_reopen_ms, 0
-        except Exception:
-            # A transient classifier failure falls back to the ordinary short
-            # speculative window instead of delaying the response for seconds.
-            logger.exception("Smart Turn inference failed; using the default speculative reopen grace")
-            return self.speculative_reopen_ms, 0
-
-        if turn_id is not None and turn_revision is not None:
-            self._smart_turn_records()[(turn_id, turn_revision)] = (result.complete, result.probability)
-
-        if result.complete:
-            logger.info(
-                "Smart Turn: complete (p=%.3f, %.1fms); using %dms speculative reopen grace",
-                result.probability,
-                result.inference_ms,
-                self.speculative_reopen_ms,
-            )
-            return self.speculative_reopen_ms, 0
-
-        processing_delay_ms = min(self.smart_turn_incomplete_delay_ms, self.smart_turn_max_wait_ms)
-        logger.info(
-            "Smart Turn: incomplete (p=%.3f, %.1fms); using %dms speculative reopen grace "
-            "and delaying processing by %dms",
-            result.probability,
-            result.inference_ms,
-            self.smart_turn_max_wait_ms,
-            processing_delay_ms,
+        return self.endpoints.evaluate(
+            audio,
+            turn_id,
+            turn_revision,
+            analyzer=self.smart_turn_analyzer,
+            pool=getattr(self, "_smart_turn_pool", None),
+            sample_rate=self.sample_rate,
+            grace_ms=self.speculative_reopen_ms,
+            max_wait_ms=self.smart_turn_max_wait_ms,
+            delay_ms=self.smart_turn_incomplete_delay_ms,
         )
-        return self.smart_turn_max_wait_ms, processing_delay_ms
 
     def process(self, audio_chunk: VADIn) -> Iterator[VADOut]:
         runtime_config = None
@@ -746,7 +520,7 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
             active_speech_duration_ms = self._current_active_speech_duration_ms()
             speech_buffer_duration_ms = self._speech_buffer_duration_ms()
             start_ms = max(0, self._audio_ms - int(speech_buffer_duration_ms))
-            effective_start_ms, effective_active_speech_duration_ms = self._effective_active_speech_for_start(
+            effective_start_ms, effective_active_speech_duration_ms = self.segments.onset(
                 start_ms,
                 active_speech_duration_ms,
             )
@@ -785,7 +559,7 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
                         )
                     )
         elif not is_triggered_now and vad_output is None:
-            self._discard_expired_pending_short_segment()
+            self.segments.expire(self._audio_ms)
 
         # Log a summary once per second instead of every chunk
         now = time.time()
@@ -830,7 +604,7 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
                 if not self._speech_started_emitted:
                     self._cancel_pending_reopen()
                 self._speech_started_emitted = False
-                self._discard_expired_pending_short_segment()
+                self.segments.expire(self._audio_ms)
                 return
 
             import torch
@@ -838,31 +612,22 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
             array = torch.cat(vad_output).cpu().numpy()
             end_ms = self._audio_ms
             raw_active_ms = self._last_utterance_active_speech_duration_ms()
-            active_speech_duration_ms = raw_active_ms
-            stitched_short_segment = False
-            # Fragments below the noise floor never merge with or replace a
-            # held segment; the pending segment's own expiry handles it.
-            if raw_active_ms >= _SHORT_SEGMENT_MIN_FRAGMENT_MS:
-                array, active_speech_duration_ms, start_ms, stitched_short_segment = self._merge_pending_short_segment(
-                    array,
-                    active_speech_duration_ms,
-                    end_ms,
-                )
-            else:
-                start_ms = self._segment_start_ms(array, end_ms)
-            duration_ms = self._segment_duration_ms(array)
+            array, active_speech_duration_ms, start_ms, stitched_short_segment = self.segments.merge(
+                array, raw_active_ms, end_ms, self.speaker_gate
+            )
+            duration_ms = self.segments.duration_ms(array)
             min_active_ms = 0.0 if self._speech_started_emitted else self._active_speech_min_ms(start_ms)
 
             duration_exceeds_limit = duration_ms > self.max_speech_ms
             gate = self.speaker_gate
             if active_speech_duration_ms < min_active_ms or duration_exceeds_limit:
                 if (
-                    self._short_segment_merge_window_ms() > 0
-                    and raw_active_ms >= _SHORT_SEGMENT_MIN_FRAGMENT_MS
+                    self.segments.window_ms > 0
+                    and raw_active_ms >= MIN_FRAGMENT_MS
                     and active_speech_duration_ms < min_active_ms
                     and duration_ms <= self.max_speech_ms
                 ):
-                    self._hold_short_segment(array, active_speech_duration_ms, start_ms, end_ms, min_active_ms)
+                    self.segments.hold(array, active_speech_duration_ms, start_ms, end_ms, gate)
                 else:
                     if gate:
                         gate.clear_segment()
@@ -935,7 +700,8 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
                 else:
                     turn_id, turn_revision = self._current_turn_metadata()
                 self._log_speech_ends += 1
-                analysis_audio = self._combined_raw_turn_audio(array)
+                # STT and Smart Turn both read the same immutable waveform.
+                # Reopening allocates a new array, so earlier readers retain their revision.
                 output_array = self._combined_turn_audio(array)
                 combined_duration_s = len(output_array) / self.sample_rate
                 turn_active_ms = self._combined_turn_active_speech_ms(active_speech_duration_ms)
@@ -948,7 +714,7 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
                     turn_revision,
                 )
                 reopen_grace_ms, processing_delay_ms = self._smart_turn_timing_ms(
-                    analysis_audio,
+                    output_array,
                     turn_id=turn_id,
                     turn_revision=turn_revision,
                 )
@@ -962,11 +728,12 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
                         )
                     )
                 self._speculative_audio_prefix = output_array
-                self._speculative_raw_audio_prefix = analysis_audio
                 self._speculative_active_speech_ms = turn_active_ms
-                self._last_final_wall_time = time.time()
                 silence_ms = getattr(self.iterator, "min_silence_samples", 0) * 1000 / self.sample_rate
                 owner_verified = bool(gate and gate.owner_verified)
+                trace(turn_id, turn_revision, "endpoint", turn_active_ms)
+                if owner_verified:
+                    trace(turn_id, turn_revision, "verified")
                 if (
                     owner_verified
                     and turn_revision
@@ -980,7 +747,9 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
                         logger.info("Owner resumed after %dms (session samples=%d)", gap, len(self._owner_pauses_ms))
                 self._last_owner_end_ms = end_ms - round(silence_ms) if owner_verified else None
                 self._last_final_audio_ms = end_ms
-                if self._should_suppress_reopen_emission(turn_id, turn_revision):
+                if getattr(self, "reopen_require_complete", False) and self.endpoints.suppress_reopen(
+                    turn_id, turn_revision
+                ):
                     # SpeechStopped above still closes the client-side pair;
                     # only the STT trigger is withheld. No reopen grace is
                     # started: nothing downstream waits on this revision.
@@ -999,9 +768,7 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
                     runtime_config=runtime_config,
                     owner_verified=owner_verified,
                     owner_pauses_ms=self._owner_pauses_ms if owner_verified else (),
-                    endpoint_probability=self._smart_turn_records().get((turn_id, turn_revision), (False, None))[1]
-                    if turn_id is not None and turn_revision is not None
-                    else None,
+                    endpoint_probability=self.endpoints.probability(turn_id, turn_revision),
                     silence_ms=silence_ms,
                     turn_id=turn_id,
                     turn_revision=turn_revision,
@@ -1017,7 +784,7 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
         if self.speaker_gate:
             self.speaker_gate.reset()
         self.iterator.reset_states()
-        self._pending_short_segment = None
+        self.segments.pending = None
         self.iterator.buffer = []
         self._total_samples = 0
         self._speech_started_emitted = False
@@ -1025,12 +792,10 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
         self._current_turn_id = None
         self._current_turn_revision = None
         self._speculative_audio_prefix = None
-        self._speculative_raw_audio_prefix = None
         self._speculative_active_speech_ms = 0.0
-        self._last_final_wall_time = None
         self._last_final_audio_ms = None
         self._pending_reopen_candidate = None
-        self._smart_turn_records().clear()
+        self.endpoints.records.clear()
         self.speculative_turns.reset()
         self.should_listen.set()
         logger.debug("VAD session state reset")

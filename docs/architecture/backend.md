@@ -1,6 +1,6 @@
 # Backend architecture (`src/chatbot`)
 
-Moved verbatim from CLAUDE.md; CLAUDE.md keeps the map and the rules.
+See the [feature map](../agents/feature-map.md) for focused tests and the [turn diagram](turn-taking.md) for timing and cancellation.
 
 ## The pipeline is threads plus queues, not async
 
@@ -12,9 +12,15 @@ mic (Swift) → recv_audio → VADHandler → spoken_prompt → NativeSTTHandler
   → LMOutputProcessor → lm_processed → SiriTTSHandler → send_audio → speakers (Swift)
 ```
 
+## Speech and turn boundaries
+
+`VAD/speech_segments.py` joins short fragments and keeps their speaker evidence. `VAD/endpoint_timing.py` records Smart Turn scores by revision. `STT/turn_timing.py` computes a pause plan from those scores, recognition and measured gaps. The handlers own the queues and session resets.
+
 With `SPEAKER_GATE=on`, VADHandler runs `LiveSpeakerGate` (`pipeline/speaker_gate.py`) on Silero-active frames. It checks the current fragment before opening a speculative revision, sending a speech onset, or concatenating the previous audio for STT. This ordering prevents a rejected speaker from cancelling playback and prevents the owner’s old audio from admitting the next speaker. A positive onset can interrupt after 1.28 seconds of active speech. Longer turns get a final majority check. When a final rejection follows an accepted onset, the server closes the speech pair and sends `turn_ignored` so Voice returns to listening. Enrollment uses the same frames, resets partial enrollment on session end and stores only the profile. See the README for limitations and settings.
 
 With `VOICE_BACKGROUND=on`, a final speaker mismatch can queue a bounded `VADAudio(background=True)` containing only the new segment. Native STT writes to the connection's private `BackgroundCaptions` buffer and returns without notifying the conversation. An explicit spoken recall question with a positive match can route a quoted excerpt through `speak_text`, bypassing model and tool execution. Unregister closes the buffer, including for late STT results.
+
+`LLM/generation.py` owns the release check, token accounting and transactional history writes. `LLM/response_delivery.py` consumes streamed events and handles server tool rounds. The model handler owns provider lifecycle, timeouts and retries.
 
 For audio turns, `LLM/voice_output.py` filters both the streamed speech and the completed assistant message before history write-back. It removes tagged reasoning and checks for recognizable planning at the start of a reply. A rejected opening can trigger one direct-answer retry before any text or tool call is released. Text-only turns bypass this filter. On local oMLX voice calls, the system prompt keeps the date and only time-related user messages receive a local clock stamp. This keeps the conversation prefix cacheable and avoids unsolicited remarks about the hour.
 
@@ -25,6 +31,8 @@ For verified speech, the model can start drafting during the final 650 ms of the
 The Mac client opts into `listening_cues` in `session.update` when echo suppression or headphones are available. Siri caches a low-volume “hmm” during warmup. During a verified, unfinished English turn with at least ten seconds of speech and 1.35 seconds of wait time left, STT can request that clip. The realtime service checks that the revision is still waiting, drops requests older than 250 ms and limits delivery to once per turn with a 45-second cooldown. The `input_audio_buffer.listening` event carries base64 PCM16 at 24 kHz. It bypasses response admission, chat history and mic muting. The client skips playback during speech, mute or an active reply.
 
 The TTS timing log starts after endpoint detection and reports only the first audio block for each stop timestamp. For end-to-end latency, pace input audio in real time and measure from the end of the spoken sample to the first audio delta.
+
+## Stage interfaces and setup
 
 To add or change a stage, subclass `BaseHandler` (`baseHandler.py`): implement `setup()` and `process(item) -> Iterator[out]`. The base loop handles the `SESSION_END` soft reset, the `PIPELINE_END` sentinel, stale-input dropping, and timing. Handlers are constructed with `defer_setup=True` so models load on handler threads while `RealtimeServer` binds HTTP first — `/health` must answer before the pipeline is ready.
 
@@ -47,7 +55,7 @@ Most bugs in this repo live here. Four cooperating mechanisms:
 
 `api/openai_realtime/` emulates the OpenAI Realtime API over a local WebSocket so the Swift client can use a standard protocol.
 
-- `websocket_router.py` — the FastAPI/uvicorn app, session claim/release, audio batching, and the `SESSION_END` drain contract: at 10s of waiting for `SESSION_END` to propagate back, only a warning is logged; the unit stays unclaimable until `SESSION_END` drains. A reconnect before 180s force-releases it (that attempt is rejected in `_claim_unit`, while unblocking the drain so a retry succeeds). At 180s it is quarantined (the session is unregistered and the unit remains unclaimable until the chain drains, possibly forever). A quarantine is logged as an error (`quarantining unit until the handler chain drains`) in the server log (`/tmp/chatbot-server.log` under `run-browser.sh`, overridable with `SERVER_LOG`). One client at a time: a second WebSocket connection is rejected with `session_limit_reached` (1008); connecting while models are still loading returns `server_starting` (1013). Endpoints are `/health`, `/v1/realtime`, and `/v1/usage`.
+- `websocket_router.py` — the FastAPI/uvicorn app, session claim/release, audio batching, and the `SESSION_END` drain contract: at 10s of waiting for `SESSION_END` to propagate back, only a warning is logged; the unit stays unclaimable until `SESSION_END` drains. A reconnect before 180s force-releases it (that attempt is rejected in `_claim_unit`, while unblocking the drain so a retry succeeds). At 180s it is quarantined (the session is unregistered and the unit remains unclaimable until the chain drains, possibly forever). A quarantine is logged as an error (`quarantining unit until the handler chain drains`) in the server log (`/tmp/chatbot-server.log` under `run-browser.sh`, overridable with `SERVER_LOG`). One client at a time: a second WebSocket connection is rejected with `session_limit_reached` (1008); connecting while models are still loading returns `server_starting` (1013). A failed setup thread reports `status=failed` and `ready=false` on health checks, and `server_setup_failed` (1011) on the socket. Only a fresh launch can recover. Endpoints are `/health`, `/v1/realtime`, and `/v1/usage`.
 - `service.py` — `RealtimeService` owns per-session state: `Chat` history, `RuntimeConfig`, transcript admission, and the event handlers under `handlers/`. Custom protocol extensions include `response.speak` and `input_audio_buffer.turn_admitted`.
 - `runtime_config.py` — `thinker` defaults from env `VOICE_THINKER` (`luna` or `pi`), overridable per session via `session.update` `thinker`. Under `pi`, no model turn is enqueued and `response.create` is rejected; the client sends `response.speak` with text to voice instead. No current client uses `pi`: Voice.app and pi-voice force `luna`; Pi results return as `[PI] …` user items that Luna speaks.
 
@@ -59,4 +67,4 @@ The FastAPI sidecar on `:7860` that used to serve `web_search`, `read_page`, `se
 
 ## Staleness contract (`build_info.py`)
 
-Reuse and restart happen only via `run-browser.sh --reuse-running` (which Voice.app runs); plain `run-browser.sh` refuses a busy port. The service fingerprints the sources it loaded at startup and reports on `/health` whether disk has since changed. Under `--reuse-running`, a service that is `stale`, `foreign` (another checkout), `hung`, or `unknown` (only when the process is `chatbot serve`) is restarted; non-Chatbot processes are never touched. `scripts/service_state.py` classifies this from one health probe. If you change what counts as "the code", update `BACKEND_SOURCES`.
+Reuse and restart happen only via `run-browser.sh --reuse-running` (which Voice.app runs); plain `run-browser.sh` refuses a busy port. The service fingerprints the sources it loaded at startup and reports on `/health` whether disk has since changed. Under `--reuse-running` the launcher can restart a stale service from this checkout. It refuses foreign, unknown, hung or unrelated listeners. Stop if a probe reports `foreign`. `scripts/service_state.py` classifies this from one health probe. If you change what counts as "the code", update `BACKEND_SOURCES`.

@@ -1061,7 +1061,7 @@ describe("per-job thinking effort", () => {
   });
 
   it("never overwrites a level the user changed while the job ran", () => {
-    const levels: string[] = ["off"];
+    const levels: string[] = ["medium"];
     const pi = {
       getThinkingLevel: () => levels[levels.length - 1],
       setThinkingLevel: (level: string) => {
@@ -1072,6 +1072,7 @@ describe("per-job thinking effort", () => {
     const event = { prompt: jobPrompt(asWork("w1"), asUser("list files")), systemPromptOptions: { sections: {} as Record<string, string> } };
     (voice as unknown as { state: VoiceState }).state = on({ job: runningJob("list files", { effort: "off" }) });
     voice.onBeforeAgentStart(event as never, {} as never);
+    assert.deepEqual(levels, ["medium", "off"], "the job must have a saved level to restore");
     // The user raises it mid-job (as /thinking would).
     levels.push("max");
     voice.feed({ tag: "stopWork" }, undefined);
@@ -1120,6 +1121,8 @@ describe("check_thinking (statusRequest)", () => {
     const snap = answered.effects.find((effect) => effect.tag === "sendSnapshot");
     const payload = JSON.parse(snap && snap.tag === "sendSnapshot" ? snap.payload : "{}");
     assert.match(payload.answer, /retry helper/);
+    assert.match(payload.note, /may still be running/);
+    assert.match(payload.note, /Do not call stop_thinking/);
     assert.equal(payload.status, "working", "a mid-turn answer does not mean done");
     assert.match(payload.note, /Do not call check_thinking again/);
   });

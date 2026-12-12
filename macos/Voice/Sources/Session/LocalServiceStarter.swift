@@ -40,6 +40,7 @@ final class LocalServiceStarter {
         case ready
         /// Current code, still loading.
         case starting
+        case failed
         /// Not current. The launcher decides whether replacement is safe;
         /// this probe is readiness-only, never proof of ownership.
         case stale
@@ -83,6 +84,7 @@ final class LocalServiceStarter {
     static func voiceStatus(code: Int, json: [String: Any]?, root: String?) -> ServiceStatus {
         guard code == 200, let json, json["ready"] != nil else { return .stale }
         guard runsCurrentCode(json, root: root) else { return .stale }
+        if json["status"] as? String == "failed" { return .failed }
         let ready = json["ready"] as? Bool == true
         return ready ? .ready : .starting
     }
@@ -110,6 +112,7 @@ final class LocalServiceStarter {
             state = await probe()
             if state == .ready { return try await prepareAudio() }
         }
+        if state == .failed { throw Self.setupFailed }
         starting = true
         defer {
             starting = false
@@ -168,11 +171,20 @@ final class LocalServiceStarter {
         launcher = process
     }
 
+    private static var setupFailed: StartupError {
+        StartupError("Voice backend setup failed. Check the model and /tmp/chatbot-server.log before retrying.")
+    }
+
     private func waitUntilReady() async throws {
         let deadline = Date().addingTimeInterval(180)
         while Date() < deadline {
             try Task.checkCancellation()
-            if await probe() == .ready { return }
+            let state = await probe()
+            if state == .ready { return }
+            if state == .failed {
+                await stopOwnLauncher()
+                throw Self.setupFailed
+            }
             if let child = launcher, !child.isRunning {
                 if await probe() == .ready { return }
                 let reason = Self.lastError(inLog: "/tmp/voice-service-startup.log").map { ": \($0)" } ?? ""

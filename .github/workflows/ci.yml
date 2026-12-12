@@ -6,6 +6,20 @@ on:
   pull_request:
 
 jobs:
+  privacy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check all incoming commits for private artifacts and credentials
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: python3 scripts/check_privacy.py --base "$BASE"
+
   voice-clients:
     runs-on: macos-14
     timeout-minutes: 15
@@ -22,6 +36,8 @@ jobs:
       - name: Pi extension tests
         working-directory: pi-voice
         run: npm test
+      - name: Typecheck Voice, enrollment and recorder
+        run: bash macos/Voice/scripts/typecheck.sh
       - name: Swift runtime tests
         run: bash macos/Voice/scripts/test.sh
 

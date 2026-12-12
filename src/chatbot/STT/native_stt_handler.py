@@ -33,8 +33,9 @@ import numpy as np
 
 from chatbot.pipeline.handler_types import STTIn, STTOut
 from chatbot.pipeline.messages import Transcription
+from chatbot.pipeline.turn_trace import trace
 from chatbot.STT.base_stt_handler import BaseSTTHandler
-from chatbot.STT.turn_timing import hesitation_only, listening_pause, pause_budget_s, thinking_pause_ms
+from chatbot.STT.turn_timing import hesitation_only, plan_pause, thinking_pause_ms
 
 logger = logging.getLogger(__name__)
 
@@ -182,6 +183,7 @@ class NativeSTTHandler(BaseSTTHandler):
                     cfg.background.remember(text)
             return
         text, error = self._transcribe(audio)
+        trace(vad_audio.turn_id, vad_audio.turn_revision, "stt", 1000 * (perf_counter() - started_s))
 
         logger.info(
             "Native STT turn=%s rev=%s audio=%.1fs total=%.3fs chars=%d%s",
@@ -206,33 +208,24 @@ class NativeSTTHandler(BaseSTTHandler):
                 # Close the input item without asking the model to answer "um".
                 text = ""
             else:
-                budget = pause_budget_s(
+                plan = plan_pause(
                     text,
-                    vad_audio.endpoint_probability,
-                    vad_audio.silence_ms,
-                    self.pause_ms,
+                    probability=vad_audio.endpoint_probability,
+                    silence_ms=vad_audio.silence_ms,
+                    maximum_ms=self.pause_ms,
                     pauses_ms=vad_audio.owner_pauses_ms,
                     revision=vad_audio.turn_revision,
+                    elapsed_s=perf_counter() - vad_audio.created_at_s,
+                    verified=vad_audio.owner_verified,
+                    active_ms=vad_audio.active_speech_ms or 0,
                 )
-                elapsed = perf_counter() - vad_audio.created_at_s
-                remaining = max(0.0, budget - elapsed)
-                # Prepare the answer during the last part of the expected pause.
-                # Hold its first word (and any tools) until the mic is clear.
-                guard = None
-                if vad_audio.owner_verified and self.pause_ms:
-                    earliest = (min(self.pause_ms, 1400) - vad_audio.silence_ms) / 1000
-                    release_in = max(remaining, earliest - elapsed)
-                    remaining = max(0.0, release_in - 0.65)
-                    guard = release_in - remaining
-                if remaining:
-                    logger.info("Waiting %.2fs for a possible continuation of %s", remaining, vad_audio.turn_id)
-                cue = None
-                if vad_audio.owner_verified and listening_pause(
-                    text, vad_audio.active_speech_ms or 0, vad_audio.endpoint_probability, remaining
-                ):
-                    cue = self.on_listening_pause
-                if (remaining or guard is not None) and not tracker.wait_for_continuation(
-                    vad_audio.turn_id, vad_audio.turn_revision, remaining, reply_guard_s=guard, on_pause=cue
+                trace(vad_audio.turn_id, vad_audio.turn_revision, "wait", 1000 * plan.wait_s)
+                if (plan.wait_s or plan.guard_s is not None) and not tracker.wait_for_continuation(
+                    vad_audio.turn_id,
+                    vad_audio.turn_revision,
+                    plan.wait_s,
+                    reply_guard_s=plan.guard_s,
+                    on_pause=self.on_listening_pause if plan.cue else None,
                 ):
                     return
         yield Transcription(

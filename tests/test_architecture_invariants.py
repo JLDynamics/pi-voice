@@ -65,3 +65,11 @@ def test_no_process_name_kills() -> None:
         "Killing by process name can take down another session's services; stop the PID or launcher you started "
         "(scripts/service_state.py):\n" + "\n".join(hits)
     )
+
+
+def test_voice_dependencies_do_not_import_the_dispatcher() -> None:
+    """The dispatcher imports the reducers and wire code, never the reverse."""
+    src = ROOT / "pi-voice/src"
+    dependencies = [src / name for name in ("child.ts", "work.ts", "voice-core.ts", "voice-face.ts")]
+    hits = _hits(dependencies, r"""from\s+['"]\./voice\.ts['"]""")
+    assert not hits, "Move shared types into voice-core.ts and display helpers into voice-face.ts:\n" + "\n".join(hits)

@@ -20,7 +20,6 @@ from time import perf_counter
 from typing import Any
 
 import numpy as np
-from rich.console import Console
 
 from chatbot.baseHandler import BaseHandler
 from chatbot.pipeline.cancel_scope import CancelScope
@@ -30,10 +29,11 @@ from chatbot.pipeline.handler_types import TTSIn, TTSOut
 from chatbot.pipeline.messages import AUDIO_RESPONSE_DONE, PIPELINE_END, EndOfResponse, TTSInput
 from chatbot.pipeline.queue_types import TextEventItem
 from chatbot.pipeline.speculative_turns import SpeculativeTurnTracker
+from chatbot.pipeline.turn_trace import trace
 from chatbot.TTS.tts_common import drop_queued_tts_inputs, strip_denoise_kwargs
 
 logger = logging.getLogger(__name__)
-console = Console()
+
 
 WARMUP_TEXT = "Hello, this is a warmup."
 
@@ -190,7 +190,7 @@ class BaseTTSHandler(BaseHandler[TTSIn, TTSOut]):
         text = self._coalesce(tts_input)
         if not text:
             return
-        console.print(f"[green]ASSISTANT: {text}")
+        logger.debug("Synthesizing %d characters", len(text))
         try:
             produced = 0
             key = (*turn_key, tts_input.cancel_generation)
@@ -205,6 +205,7 @@ class BaseTTSHandler(BaseHandler[TTSIn, TTSOut]):
                     self._previous_phrase = key
                 stopped = tts_input.speech_stopped_at_s
                 if stopped is not None and stopped != self._last_timed_stop:
+                    trace(tts_input.turn_id, tts_input.turn_revision, "audio", 1000 * (perf_counter() - stopped))
                     logger.info("Speech stopped to first audio: %.3fs", perf_counter() - stopped)
                     self._last_timed_stop = stopped
                 produced += int(getattr(audio, "size", len(audio)))

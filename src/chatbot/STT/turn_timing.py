@@ -3,6 +3,7 @@
 import math
 import os
 import re
+from dataclasses import dataclass
 
 _DEFAULT_MAX_MS = 5500
 _UNFINISHED = re.compile(
@@ -90,3 +91,37 @@ def listening_pause(text: str, active_ms: float, probability: float | None, rema
     ):
         return False
     return bool(_UNFINISHED.search(words) or (probability is not None and probability < 0.35))
+
+
+@dataclass(frozen=True)
+class PausePlan:
+    wait_s: float
+    guard_s: float | None
+    cue: bool
+
+
+def plan_pause(
+    text: str,
+    *,
+    probability: float | None,
+    silence_ms: float,
+    maximum_ms: int,
+    pauses_ms: tuple[int, ...],
+    revision: int,
+    elapsed_s: float,
+    verified: bool,
+    active_ms: float,
+) -> PausePlan:
+    """Decide when to draft, when to release and whether to signal listening.
+
+    Any time already spent in detection, queueing or STT counts toward the
+    pause. Only verified speakers get speculative drafting and listening cues.
+    """
+    budget = pause_budget_s(text, probability, silence_ms, maximum_ms, pauses_ms=pauses_ms, revision=revision)
+    wait = max(0.0, budget - elapsed_s)
+    if not verified or not maximum_ms:
+        return PausePlan(wait, None, False)
+    earliest = (min(maximum_ms, 1400) - silence_ms) / 1000
+    release = max(wait, earliest - elapsed_s)
+    wait = max(0.0, release - 0.65)
+    return PausePlan(wait, release - wait, listening_pause(text, active_ms, probability, wait))

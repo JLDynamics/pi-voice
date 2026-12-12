@@ -127,3 +127,31 @@ def test_listening_cue_needs_sustained_unfinished_speech_and_time_to_resume():
     assert not listening_pause("What do you think?", 14000, 0.10, 3.5)
     assert not listening_pause("Give me a second.", 14000, 0.10, 3.5)
     assert not listening_pause("I don't want to be interrupted. Let me think.", 14000, 0.10, 3.5)
+
+
+def test_pause_plan_accounts_for_elapsed_stt_and_reserves_output_guard():
+    from chatbot.STT.turn_timing import plan_pause
+
+    def plan(text, verified=True, elapsed=0.4):
+        return plan_pause(
+            text,
+            probability=0.1,
+            silence_ms=800,
+            maximum_ms=5500,
+            pauses_ms=(),
+            revision=1,
+            elapsed_s=elapsed,
+            verified=verified,
+            active_ms=14000,
+        )
+
+    paused = plan("I was going to...")
+    assert paused.wait_s == pytest.approx(3.65)
+    assert paused.guard_s == pytest.approx(0.65) and paused.cue
+    unverified = plan("I was going to...", verified=False)
+    assert unverified.wait_s == pytest.approx(4.3)
+    assert unverified.guard_s is None and not unverified.cue
+    clear = plan("What day is it?")
+    assert clear.wait_s == 0 and clear.guard_s == pytest.approx(0.2) and not clear.cue
+    expired = plan("I was going to...", elapsed=5)
+    assert expired.wait_s == expired.guard_s == 0 and not expired.cue

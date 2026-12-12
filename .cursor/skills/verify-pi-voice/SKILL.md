@@ -10,7 +10,7 @@ pi-voice has no window. The user surface is speech (or typing in Pi's composer) 
 | `--via` | What runs | Proves | Needs |
 | --- | --- | --- | --- |
 | `backend` | the Python backend over its real WebSocket | model turns, VAD, startup-pack injection | nothing extra |
-| `voice` | headless `Voice.app` from this checkout (muted for conversation and memory; unmuted for handoff, steer and stop, which check the spoken ack); the harness plays the Pi extension on stdio | Agent's tools (`spawn_thinking`, `stop_thinking`), `[FINAL]`/`[STATUS]` handling, job journal | working audio IO |
+| `voice` | headless `Voice.app` from this checkout (muted for conversation and memory; unmuted for handoff, steer and stop, which check the spoken ack); the harness plays the Pi extension on stdio | Agent's tools (`spawn_thinking`, `check_thinking`, `stop_thinking`), `[FINAL]`/`[STATUS]` handling, job journal | working audio IO |
 | `pi` | real `pi` in a PTY with this checkout's extension and `/voice` | the whole chain: handoff to Pi, result spoken, shared log, reconnect pack | working audio IO, Pi model tokens, unmuted mic and speaker |
 
 Every drive is a real path. Nothing calls internal setters; the only stand-in is the harness replying as Pi on the `voice` layer, which is the NDJSON contract Voice.app already isolates.
@@ -56,7 +56,7 @@ $SKILL/scripts/pv.py drive handoff
 $SKILL/scripts/pv.py drive steer
 $SKILL/scripts/pv.py drive stop
 $SKILL/scripts/pv.py drive memory
-$SKILL/scripts/pv.py drive handoff --via pi             # full chain, real Pi (pins VOICE_WORKERS=single: the job reaches Pi's own session)
+$SKILL/scripts/pv.py drive handoff --via pi             # full chain, real Pi
 $SKILL/scripts/pv.py drive memory --via pi              # /voice, stop, /voice again
 $SKILL/scripts/pv.py drive noaudio                      # no audio IO: readable error, exit 3, no crash
 $SKILL/scripts/pv.py drive pack                         # 3 calls: first live turn after a pack is answered
@@ -91,6 +91,7 @@ Stops only what the run started: drive children recorded in `state.json` (by pro
 
 ## Helpers
 
+- [Synthetic voice benchmark](../../../benchmarks/README.md) for paced PCM, pause handling, recall and speaking rate. It manages its own launch and cleanup.
 - `scripts/pv.py`: `launch`, `doctor`, `drive <feature> [--via backend|voice|pi]`, `env`, `cleanup`; every subcommand takes `--run <run-id>` (default: the latest run). Standard library only.
 - `scripts/seed-history.mjs`: writes a synthetic earlier call into a scratch cabinet with the extension's own `Conversation` code, reopens it, and prints the startup pack. `PI_VOICE_CONFIG=<dir> PV_PROJ=<folder> PV_SRC=pi-voice/src node $SKILL/scripts/seed-history.mjs`.
 - `scripts/ws_recall.py`: replays a pack on the backend WebSocket the way Voice.app does (no reply requested), then asks one question. `.venv/bin/python $SKILL/scripts/ws_recall.py <ws_url> <pack.json> <question> <out.json>`.
@@ -105,6 +106,6 @@ Before saying a change is done, read `references/completion-criteria.md`. It say
 - `--via pi` must stay unmuted: work is dropped while muted, by design, with no spoken ack. `--via voice` handoff, steer and stop are unmuted too: while muted Voice skips its fallback ack when the model calls a tool without speaking, so an ack check would only pass by luck. Unmuted drives open the real mic and play speech aloud; run them in a quiet room. They fail `no room speech or echo heard while the mic was open` if the mic picked anything up.
 - `--via backend` skips Voice.app's own `session.update`, so it cannot show tool calls.
 - Model replies vary. Checks match loose content (`hello`, `4|four`, file names). One failing content check is a reason to read `drive.log`, not to loosen the regex.
-- Port 8766 belongs to the user. A launcher or `/voice` from any checkout on 8766 restarts `stale` or `foreign` services; this skill never uses it.
+- Port 8766 belongs to the user. Stop on a foreign listener. This skill uses an isolated port.
 - A Swift change needs `launch --build`; doctor fails on a stale build. A backend change needs a fresh `launch` (doctor fails on `stale`).
 - Tracing one handoff: the work id appears in the journal (`pi-voice.jobs.jsonl`), in Voice's stderr log as `[PiJob] {...}` lines, and in the same log as extension lines `[pi-voice] job <id> ...`; ignored stdio lines are logged there once per reason. `pv.py logs --job <id>` collects them.

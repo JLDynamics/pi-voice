@@ -23,24 +23,6 @@ if [[ "${1:-}" != "--mutate" ]]; then
   exit 0
 fi
 
-# List of files that will be mutated
-MUTATED_FILES=(
-  "macos/Voice/Sources/Session/HeadlessBridge.swift"
-  "macos/Voice/Sources/Session/VoiceTools.swift"
-  "macos/Voice/Sources/Session/PiJobTracker.swift"
-  "macos/Voice/Sources/Session/VoiceRuntime.swift"
-  "pi-voice/src/child.ts"
-  "src/chatbot/LLM/voice_prompt.py"
-)
-
-# 1. Refuse to run if any file to mutate has uncommitted changes
-for file in "${MUTATED_FILES[@]}"; do
-  if ! git diff --quiet -- "$file" || ! git diff --cached --quiet -- "$file"; then
-    echo "ERROR: Refusing to run --mutate because file has uncommitted changes: $file" >&2
-    exit 1
-  fi
-done
-
 TEMP_DIR=$(mktemp -d)
 CURRENT_TARGET=""
 CURRENT_BACKUP=""
@@ -56,6 +38,7 @@ trap cleanup EXIT INT TERM
 
 # Mutation table: label | file | literal_to_replace | replacement | suite_command
 MUTATIONS=(
+  'Swift admission type|macos/Voice/Sources/Session/VoiceRuntime.swift|static let event = "input_audio_buffer.turn_admitted"|static let event = "input_audio_buffer.wrong"|bash macos/Voice/scripts/test.sh'
   'Swift HeadlessBridge emit key "item_id" -> "itemId"|macos/Voice/Sources/Session/HeadlessBridge.swift|"item_id": itemId ?? ""|"itemId": itemId ?? ""|bash macos/Voice/scripts/test.sh'
   'Swift HeadlessBridge inbound "speak" -> "speech"|macos/Voice/Sources/Session/HeadlessBridge.swift|string("speak")|string("speech")|bash macos/Voice/scripts/test.sh'
   'Swift VoiceTools HeadlessTools "spawn_thinking" -> "spawn_think"|macos/Voice/Sources/Session/VoiceTools.swift|static let spawnThinking = "spawn_thinking"|static let spawnThinking = "spawn_think"|bash macos/Voice/scripts/test.sh'
@@ -72,7 +55,7 @@ MUTATIONS=(
   'TS child.ts effort decode always off|pi-voice/src/child.ts|return typeof value === "string" && (THINKING_EFFORTS as readonly string[]).includes(value)|return typeof value !== "string"|node --test '\''pi-voice/src/*.test.ts'\'''
   'TS work.ts mid-job handoff marks the old job superseded|pi-voice/src/work.ts|if (state.job.tag === "running") {|if (false) {|node --test '\''pi-voice/src/*.test.ts'\'''
   'TS voice.ts restore ignores a mid-job user change|pi-voice/src/voice.ts|if (current !== jobEffort) return;|if (false) return;|node --test '\''pi-voice/src/*.test.ts'\'''
-  'TS work.ts snapshot note drops the no-stop rule|pi-voice/src/work.ts|This is Pi'\''s answer so far and the task may still be running.|This is Pi'\''s answer so far.|node --test '\''pi-voice/src/*.test.ts'\'''
+  'TS work.ts partial answer loses the running-job warning|pi-voice/src/work.ts|This is Pi'\''s answer so far and the task may still be running.|This is Pi'\''s answer so far.|node --test '\''pi-voice/src/*.test.ts'\'''
   'TS child.ts toVoice muted } -> mute: muted }|pi-voice/src/child.ts|muted }|mute: muted }|node --test '\''pi-voice/src/*.test.ts'\'''
   'TS child.ts JOB_UPDATE_STATUSES "dropped" -> "declined"|pi-voice/src/child.ts|"dropped"|"declined"|node --test '\''pi-voice/src/*.test.ts'\'''
   'TS child.ts VOICE_HISTORY -> VOICE_HIST|pi-voice/src/child.ts|VOICE_HISTORY|VOICE_HIST|node --test '\''pi-voice/src/*.test.ts'\'''
@@ -80,6 +63,18 @@ MUTATIONS=(
   'Python voice_prompt check_thinking -> check_status|src/chatbot/LLM/voice_prompt.py|call check_thinking once and answer from what it returns|call check_status once and answer from what it returns|uv run pytest -q tests/test_contract.py tests/test_voice_prompt.py'
   'Python voice_prompt steer rule dropped|src/chatbot/LLM/voice_prompt.py|That steers Pi: the latest brief wins and replaces the current task,|That sends Pi a new brief.|uv run pytest -q tests/test_contract.py tests/test_voice_prompt.py'
 )
+
+# Derive the guard from the table so a new mutation cannot skip it.
+for entry in "${MUTATIONS[@]}"; do
+  IFS='|' read -r _ file _ <<< "$entry"
+  if ! git diff --quiet -- "$file" || ! git diff --cached --quiet -- "$file"; then
+    echo "ERROR: Refusing to mutate a file with uncommitted changes: $file" >&2
+    exit 1
+  fi
+done
+
+# A failing baseline would count every broken suite as a caught mutation.
+run_all_suites
 
 RESULTS=()
 ANY_SURVIVED=0
