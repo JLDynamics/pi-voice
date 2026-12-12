@@ -144,6 +144,18 @@ def test_live_onset_waits_for_identity_and_rechecks_a_miss(tmp_path):
     assert live.gate._embedder.calls == 3
 
 
+def test_only_a_clear_miss_shortens_the_gap_and_only_for_this_segment(tmp_path):
+    near = np.array([0.58, np.sqrt(1 - 0.58**2)], dtype=np.float32)
+    live = _live(tmp_path, [OTHER, OTHER, near, OWNER])
+    live.add_frame(_audio(1.3))
+    assert not live.allows_onset() and live.early_split
+    assert not live.finish() and not live.early_split
+    live.add_frame(_audio(1.3))
+    assert not live.allows_onset() and not live.early_split
+    live.add_frame(_audio(1.0))
+    assert live.finish() and live.owner_verified
+
+
 def test_inconclusive_onset_can_recover_with_more_speech(tmp_path):
     live = _live(tmp_path, [OTHER, OWNER])
     live.add_frame(_audio(1.3))

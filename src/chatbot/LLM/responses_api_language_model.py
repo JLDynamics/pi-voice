@@ -32,6 +32,7 @@ from chatbot.LLM.provider_events import (
     ToolCall,
     Usage,
 )
+from chatbot.LLM.voice_recall import focus_recall
 from chatbot.utils.utils import generate_id
 
 logger = logging.getLogger(__name__)
@@ -93,6 +94,7 @@ class ResponsesApiModelHandler(BaseOpenAICompatibleHandler):
         # model's entire prefix cache. Timestamp only the latest request copy.
         if self._stream_turn and self._stream_turn.wants_audio and self.model_name.lower().startswith("omlx/"):
             self._stamp_latest_user(items)
+            focus_recall(items)
         return items
 
     @staticmethod

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
+from typing import Any
 
 from chatbot.LLM.provider_events import AssistantMessage, ProviderEvent, TextDelta
 
@@ -109,3 +110,17 @@ def voice_events(events: Iterator[ProviderEvent]) -> Iterator[ProviderEvent]:
         yield event
     if tail := speech.feed("", final=True):
         yield TextDelta(text=tail)
+
+
+def direct_answer_retry(items: list[Any]) -> list[Any]:
+    """Reinforce the speech boundary without replacing the question with a new user turn."""
+    reminder = (
+        "Speak your final answer directly to the person in one short sentence. "
+        "If context is missing, ask for the specific missing detail. "
+        "Never describe the user, the request, your reasoning or your plan."
+    )
+    if items and items[0].get("role") == "system":
+        system = items[0]
+        content = [*system["content"], {"type": "input_text", "text": reminder}]
+        return [{**system, "content": content}, *items[1:]]
+    return [{"role": "system", "type": "message", "content": [{"type": "input_text", "text": reminder}]}, *items]

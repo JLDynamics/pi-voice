@@ -36,6 +36,9 @@ MODEL_URL = (
 # Use a longer sample for early interruption than for a final short command.
 MIN_VERDICT_SECONDS = 0.384
 ONSET_SECONDS = 1.28
+# Reserve the normal pause window for uncertain early scores. This margin
+# only controls segmentation, never whether a speaker passes verification.
+SPEAKER_CHANGE_MARGIN = 0.10
 DEFAULT_THRESHOLD = 0.6
 WINDOW_SECONDS = 2.0
 MAX_WINDOWS = 4
@@ -245,6 +248,12 @@ class SpeakerGate:
         except OSError:
             self._profile_mtime = None
 
+    @property
+    def cutoff(self) -> float:
+        if self.threshold is not None:
+            return self.threshold
+        return self._profile.threshold if self._profile is not None else DEFAULT_THRESHOLD
+
     def verdict(self, audio: np.ndarray, sample_rate: int) -> tuple[GateVerdict, float | None, str]:
         profile = self._load_profile()
         if profile is None:
@@ -265,7 +274,7 @@ class SpeakerGate:
             if embedding is None or not _valid_vector(embedding) or embedding.shape != profile.centroid.shape:
                 return GateVerdict.SKIP, None, "embedding failed"
             similarities.append(float(np.dot(_unit(np.asarray(embedding, dtype=np.float32)), unit_centroid)))
-        cutoff = self.threshold if self.threshold is not None else profile.threshold
+        cutoff = self.cutoff
         # The lower median needs a strict majority. One owner window cannot
         # authorize a long TV segment. Never lower the cutoff on repeated misses.
         cosine = sorted(similarities)[(len(similarities) - 1) // 2]
@@ -312,6 +321,7 @@ class LiveSpeakerGate:
         self._frames: list[np.ndarray] = []
         self._samples = 0
         self._onset: GateVerdict | None = None
+        self._early_split = False
 
     def add_frame(self, frame: np.ndarray) -> None:
         self._frames.append(frame)
@@ -327,6 +337,7 @@ class LiveSpeakerGate:
         self._frames.insert(0, audio)
         self._samples += len(audio)
         self._onset = None
+        self._early_split = False
 
     def allows_onset(self) -> bool:
         """Check once, before a candidate can interrupt playback or reopen a turn."""
@@ -350,7 +361,18 @@ class LiveSpeakerGate:
             reason,
             (time.perf_counter() - started) * 1000,
         )
+        if phase == "onset":
+            self._early_split = (
+                verdict is GateVerdict.MISMATCH
+                and score is not None
+                and score <= self.gate.cutoff - SPEAKER_CHANGE_MARGIN
+            )
         return verdict
+
+    @property
+    def early_split(self) -> bool:
+        """Only a clear mismatch justifies looking for a speaker change."""
+        return self._early_split
 
     @property
     def checking(self) -> bool:

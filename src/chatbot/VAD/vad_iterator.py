@@ -85,6 +85,7 @@ class VADIterator:
         self._prefix_samples = 0
         self.active_speech_samples = 0
         self.last_utterance_active_speech_samples = 0
+        self.last_silence_samples = 0
         self._pre_speech_buffer.clear()
         self._pre_speech_samples = 0
 
@@ -146,7 +147,7 @@ class VADIterator:
         return self._buffer_samples
 
     @torch.no_grad()
-    def __call__(self, x: torch.Tensor) -> list[torch.Tensor] | None:
+    def __call__(self, x: torch.Tensor, *, max_silence_ms: int | None = None) -> list[torch.Tensor] | None:
         """
         x: torch.Tensor
             audio chunk (see examples in repo)
@@ -196,8 +197,12 @@ class VADIterator:
             if not self.frame_active:
                 if not self.temp_end:
                     self.temp_end = self.current_sample
-                if self.current_sample - self.temp_end < self.min_silence_samples:
+                silence = self.min_silence_samples
+                if max_silence_ms is not None:
+                    silence = min(silence, self.sampling_rate * max_silence_ms // 1000)
+                if self.current_sample - self.temp_end < silence:
                     return None
+                self.last_silence_samples = silence
 
                 # End of speech: keep the final low-confidence chunks that were
                 # observed before VAD decided the utterance was done.

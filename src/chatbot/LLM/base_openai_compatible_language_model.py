@@ -20,7 +20,7 @@ from chatbot.LLM.response_delivery import ResponseDelivery
 from chatbot.LLM.server_tools import MAX_TOOL_ROUNDS, TOOL_TIME_BUDGET_S, ServerToolExecutor
 from chatbot.LLM.text_prompt import build_text_system_prompt
 from chatbot.LLM.utils import resolve_auto_language
-from chatbot.LLM.voice_output import PlanningDetected, voice_events
+from chatbot.LLM.voice_output import PlanningDetected, direct_answer_retry, voice_events
 from chatbot.LLM.voice_prompt import build_voice_system_prompt
 from chatbot.pipeline.cancel_scope import CancelScope
 from chatbot.pipeline.handler_types import LLMIn, LLMOut
@@ -345,19 +345,7 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
                                 yield turn.chunk(text="Could you say that another way?")
                             return False, None
                         logger.warning("Withheld planning from voice output. Retrying once for a direct answer.")
-                        api_input = [
-                            *api_input,
-                            {
-                                "role": "user",
-                                "type": "message",
-                                "content": [
-                                    {
-                                        "type": "input_text",
-                                        "text": "Answer me directly in one short sentence. Omit all analysis.",
-                                    }
-                                ],
-                            },
-                        ]
+                        api_input = direct_answer_retry(api_input)
                 self._close_response(api_response)
                 api_response = None
                 if not generation_completed:

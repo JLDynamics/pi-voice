@@ -357,6 +357,7 @@ class _StaticVADIterator:
         self._speech_chunks = speech_chunks or self.buffer
         self.active_speech_samples = active_speech_samples
         self.last_utterance_active_speech_samples = last_utterance_active_speech_samples
+        self.last_silence_samples = 0
 
     def __call__(self, _chunk: torch.Tensor) -> list[torch.Tensor] | None:
         return self._vad_output

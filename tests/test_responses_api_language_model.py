@@ -975,6 +975,10 @@ def test_voice_retries_unmarked_planning_without_speaking_or_replaying_it(openin
     outputs = list(handler.process(request))
     assert [o.text for o in outputs if isinstance(o, LLMResponseChunk)] == ["I hear you."]
     assert handler.client.responses.create.call_count == 2
+    first, retry = [call.kwargs["input"] for call in handler.client.responses.create.call_args_list]
+    assert retry[-1] == first[-1]
+    assert [item["role"] for item in retry] == ["system", "user"]
+    assert retry[0] != first[0]
     assert [item.content[0].text for item in request.runtime_config.chat.buffer] == ["Hi", "I hear you."]
 
 
@@ -1044,3 +1048,28 @@ def test_resume_while_preparing_reply_withholds_first_output_and_history(kind):
         outputs = pending.result(timeout=1)
     assert all(isinstance(o, EndOfResponse) for o in outputs)
     assert not any(item.role == "assistant" for item in request.runtime_config.chat.buffer)
+
+
+@pytest.mark.parametrize(
+    "model, audio, focused", [("omlx/Qwen4", True, True), ("omlx/Qwen4", False, False), ("other", True, False)]
+)
+def test_recall_is_local_voice_request_only(model, audio, focused):
+    handler = _make_handler()
+    handler.model_name = model
+    handler.client = MagicMock()
+    handler.client.responses.create.return_value = _voice_stream("Amber Vale.")
+    pack = (
+        "[Background context from the shared conversation. It may be incomplete or stale.]\nLatest:\n"
+        "2026-12-01T12:00:00.000Z User: Today I named the garden Amber Vale.\n"
+        "[End of background. The next user message is the user talking now.]"
+    )
+    request = _make_request(pack, chat_size=5)
+    question = "What did I name the garden?"
+    request.runtime_config.chat.add_item(make_user_message(question))
+    if not audio:
+        request.response = RealtimeResponseCreateParams(output_modalities=["text"])
+    list(handler.process(request))
+    sent = handler.client.responses.create.call_args.kwargs["input"][-1]["content"][0]["text"]
+    assert ("Amber Vale" in sent) == focused
+    assert sent.endswith(question) and "[Local time" not in sent
+    assert [m.content[0].text for m in request.runtime_config.chat.buffer][:2] == [pack, question]

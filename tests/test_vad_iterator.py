@@ -253,3 +253,22 @@ def test_long_utterance_compacts_tiny_chunks_without_losing_samples() -> None:
     assert iterator.speech_buffer_samples() == chunk_count * 512
     assert len(iterator.buffer) < chunk_count
     assert iterator.speech_buffer_samples() == sum(len(t) for t in iterator.speech_buffer())
+
+
+def test_short_break_after_rejected_onset_resets_only_this_segment() -> None:
+    # Seven 32 ms quiet frames separate speakers. The next, accepted speaker
+    # still has the full 800 ms to pause without being split.
+    iterator = VADIterator(_FakeVADModel([0.9] + [0.1] * 7 + [0.9] + [0.1] * 26), min_silence_duration_ms=800)
+    quiet = torch.zeros(512)
+    assert iterator(torch.ones(512)) is None
+    for _ in range(6):
+        assert iterator(quiet, max_silence_ms=192) is None
+    assert iterator(quiet, max_silence_ms=192) is not None
+    assert iterator.last_silence_samples == 3072
+    assert iterator(torch.full((512,), 2.0)) is None
+    for _ in range(25):
+        assert iterator(quiet) is None
+    owner = iterator(quiet)
+    assert owner and len(owner) == 27
+    assert torch.all(owner[0] == 2)
+    assert iterator.last_silence_samples == 12800

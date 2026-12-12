@@ -44,7 +44,9 @@ def speech(root: Path, voice: str, text: str) -> np.ndarray:
         return np.frombuffer(audio.readframes(audio.getnframes()), dtype="<i2")
 
 
-async def probe(run: Path, profile: Path, enrollment: np.ndarray, clips: dict[str, np.ndarray]) -> None:
+async def probe(
+    run: Path, profile: Path, enrollment: np.ndarray, clips: dict[str, np.ndarray], transition: np.ndarray
+) -> None:
     state = json.loads((run / "state.json").read_text())
     log = run / "logs/server.log"
     async with websockets.connect(state["ws_url"]) as ws:
@@ -55,7 +57,7 @@ async def probe(run: Path, profile: Path, enrollment: np.ndarray, clips: dict[st
         if json.loads(await ws.recv())["type"] != "session.updated":
             raise RuntimeError("session setup failed")
 
-        async def check(label: str, samples: np.ndarray, expected: bool) -> None:
+        async def check(label: str, samples: np.ndarray, expected: bool, *, check_switch: bool = False) -> None:
             offset = log.stat().st_size
             pcm = bytes(16000) + samples.astype("<i2").tobytes() + bytes(32000 * 4)
             for i in range(0, len(pcm), 1280):
@@ -64,10 +66,14 @@ async def probe(run: Path, profile: Path, enrollment: np.ndarray, clips: dict[st
                 if i % 12800 == 0:
                     await asyncio.sleep(0.01)
             events = []
+            transcript = ""
             deadline = time.monotonic() + 12
             while time.monotonic() < deadline:
                 try:
-                    events.append(json.loads(await asyncio.wait_for(ws.recv(), 0.4))["type"])
+                    event = json.loads(await asyncio.wait_for(ws.recv(), 0.4))
+                    events.append(event["type"])
+                    if event["type"] == "conversation.item.input_audio_transcription.completed":
+                        transcript += event["transcript"].lower()
                 except TimeoutError:
                     # Silence alone could mean the VAD never fired, or a dead service.
                     decisions = log.read_bytes()[offset:].decode(errors="replace")
@@ -82,6 +88,11 @@ async def probe(run: Path, profile: Path, enrollment: np.ndarray, clips: dict[st
                     raise RuntimeError(f"{label}: expected admission, got {events}")
             elif events:
                 raise RuntimeError(f"{label}: unexpected interruption or turn {events}")
+            if check_switch:
+                if events.count("input_audio_buffer.turn_admitted") != 1 or not (
+                    "minutes" in transcript and "hour" in transcript and "bicycle" not in transcript
+                ):
+                    raise RuntimeError("expected only the owner's question after a speaker change")
             print(f"PASS {label}  {'admitted' if expected else 'rejected without onset'}", flush=True)
 
         await check("enrollment", enrollment, True)
@@ -95,6 +106,18 @@ async def probe(run: Path, profile: Path, enrollment: np.ndarray, clips: dict[st
         await check("owner with quieter competing speech", (owner + 0.2 * other) / 1.2, True)
         await check("louder competing speech", (owner + 5 * other) / 6, False)
         await check("owner after rejections", clips[OWNER], True)
+        await check("owner 450ms after background", transition, True, check_switch=True)
+
+
+def speaker_transition(folder: Path) -> np.ndarray:
+    def clip(voice: str, text: str) -> np.ndarray:
+        samples = speech(folder, voice, text)
+        active = np.flatnonzero(abs(samples.astype(int)) > 150)
+        return samples[max(0, active[0] - 480) : active[-1] + 480]
+
+    background = clip("Daniel", "The purple bicycle is near the fountain. Please leave the purple bicycle by the park.")
+    owner = clip(OWNER, "Hello there, can you tell me how many minutes there are in one hour?")
+    return np.concatenate((background, np.zeros(7200, dtype=np.int16), owner))
 
 
 def main() -> None:
@@ -112,11 +135,13 @@ def main() -> None:
     with tempfile.TemporaryDirectory(dir=root) as folder:
         enrollment = speech(Path(folder), OWNER, ENROLLMENT)
     with tempfile.TemporaryDirectory(dir=root) as folder:
+        transition = speaker_transition(Path(folder))
+    with tempfile.TemporaryDirectory(dir=root) as folder:
         clips = {name: speech(Path(folder), name, TEST) for name in [OWNER, "Alex", "Karen", "Fred", "Daniel"]}
     try:
         subprocess.run([sys.executable, PV, "launch"], env=env, check=True)
         run = root / (root / "latest").read_text().strip()
-        asyncio.run(probe(run, profile, enrollment, clips))
+        asyncio.run(probe(run, profile, enrollment, clips, transition))
     finally:
         if (root / "latest").exists():
             subprocess.run([sys.executable, PV, "cleanup"], env=env, check=True)

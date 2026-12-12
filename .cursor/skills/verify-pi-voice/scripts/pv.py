@@ -549,6 +549,13 @@ def drive_conversation_backend(run: Path, st: dict[str, Any], proof: Proof) -> N
     )
 
 
+def recalls_project(text: str) -> bool:
+    """The project name and all three files must survive the same answer."""
+    return bool(re.search(r"\bpelican\s+harbou?r\b", text, re.I)) and all(
+        re.search(rf"\b{stem}\b", text, re.I) for stem in ("readme", "notes", "main")
+    )
+
+
 def drive_memory_backend(run: Path, st: dict[str, Any], proof: Proof) -> None:
     pack = seed_pack(run, proof)
     text = pack[0]["text"] if pack else ""
@@ -584,7 +591,7 @@ def drive_memory_backend(run: Path, st: dict[str, Any], proof: Proof) -> None:
     )
     proof.check(
         "Agent recalls the earlier call from the pack",
-        re.search(r"pelican", recall.get("transcript", ""), re.I),
+        recalls_project(recall.get("transcript", "")),
         recall.get("transcript"),
     )
     proof.check("recall used no tool (answered from the pack)", not recall.get("tool_calls"), recall.get("tool_calls"))
@@ -825,7 +832,11 @@ def drive_memory_voice(run: Path, st: dict[str, Any], proof: Proof) -> None:
             ("spoken", "work"),
             60,
         )
-        proof.check("Agent recalls the earlier call from the pack", mentions(reply, r"pelican"), reply)
+        proof.check(
+            "Agent recalls the earlier call from the pack",
+            reply and reply.get("type") == "spoken" and recalls_project(reply.get("text", "")),
+            reply,
+        )
         proof.check("recall did not hand off to Pi", not voice.after(t, "work"), voice.after(t, "work"))
     finally:
         voice.quit()

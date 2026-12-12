@@ -503,14 +503,21 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
         import torch
 
         was_triggered = self.iterator.triggered
-        vad_output = self.iterator(torch.from_numpy(audio_float32))
+        gate = self.speaker_gate
+        frame = torch.from_numpy(audio_float32)
+        # A TV speaker can finish just before the owner starts. Close the
+        # rejected fragment at a short break so the next voice is scored
+        # independently. Final verification still applies to both segments.
+        if gate and gate.early_split:
+            vad_output = self.iterator(frame, max_silence_ms=192)
+        else:
+            vad_output = self.iterator(frame)
         if self.iterator.triggered and not was_triggered:
             # Use the first active frame, excluding pre-roll and verification delay.
             self._segment_onset_ms = self._audio_ms - round(len(audio_int16) * 1000 / self.sample_rate)
 
         # Only Silero-active frames count for identity. STT still gets the
         # original waveform, including its pre-roll and natural pauses.
-        gate = self.speaker_gate
         if gate and self.iterator.frame_active:
             gate.add_frame(audio_float32)
 
@@ -729,7 +736,7 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
                     )
                 self._speculative_audio_prefix = output_array
                 self._speculative_active_speech_ms = turn_active_ms
-                silence_ms = getattr(self.iterator, "min_silence_samples", 0) * 1000 / self.sample_rate
+                silence_ms = self.iterator.last_silence_samples * 1000 / self.sample_rate
                 owner_verified = bool(gate and gate.owner_verified)
                 trace(turn_id, turn_revision, "endpoint", turn_active_ms)
                 if owner_verified:
