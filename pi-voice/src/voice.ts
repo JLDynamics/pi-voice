@@ -9,8 +9,7 @@ import type {
   SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem, Component } from "@earendil-works/pi-tui";
-import { clearOwnedLease, liveForeignOwner, reapOrphans, VoiceChild, type ThinkingEffort, type VoiceHistoryTurn } from "./child.ts";
-import { applyWorkerEffect, startWorkersIfEnabled, type WorkerHandle } from "./worker.ts";
+import { clearOwnedLease, liveForeignOwner, openVoiceTool, reapOrphans, VoiceChild, type ThinkingEffort, type VoiceHistoryTurn } from "./child.ts";
 import {
   jobIdFromText,
   jobPrompt,
@@ -132,6 +131,8 @@ export function parseSlash(args: string): VoiceCommand | { tag: "unknown"; raw: 
   if (head === "stop") return { tag: "stop" };
   if (head === "mute") return { tag: "toggleMic" };
   if (head === "unmute") return { tag: "setMic", closed: false };
+  if (head === "record") return { tag: "record" };
+  if (head === "enroll") return { tag: "enroll" };
   if (head === "new") return { tag: "newConversation" };
   if (head === "resume") {
     const selector = rest.join(" ").trim();
@@ -144,6 +145,16 @@ export function handleCommand(state: VoiceState, command: VoiceCommand): Step {
   // Conversation switching is owned by Voice.slash, which never reaches the
   // reducer; this keeps the reducer total over the widened command type.
   if (command.tag === "newConversation" || command.tag === "resumeConversation") return keep(state);
+  if (command.tag === "record") {
+    return keep(state, state.tag === "off"
+      ? [{ tag: "openRecorder" }]
+      : [{ tag: "notify", kind: "warning", message: "Use /voice stop before recording a conversation." }]);
+  }
+  if (command.tag === "enroll") {
+    return keep(state, state.tag === "off"
+      ? [{ tag: "openEnrollment" }]
+      : [{ tag: "notify", kind: "warning", message: "Use /voice stop before setting up a voice profile." }]);
+  }
   if (command.tag === "stop") {
     if (state.tag === "off") return keep(state);
     return stopLive(state);
@@ -184,8 +195,6 @@ export function step(state: VoiceState, event: VoiceEvent, world: StepWorld): St
     case "childExit":
     case "shutdown":
     case "speechStarted":
-    case "workerReady":
-    case "workerError":
       return stepLifecycle(state, event, world);
     case "spokenDelta":
     case "composerInput":
@@ -198,10 +207,6 @@ export function step(state: VoiceState, event: VoiceEvent, world: StepWorld): St
     case "statusRequest":
     case "jobMessage":
     case "agentSettled":
-    case "workerJob":
-    case "workerResult":
-    case "workerStatus":
-    case "workerList":
       return stepJob(state, event, world);
   }
 }
@@ -220,8 +225,6 @@ export class Voice {
   private readonly pi: ExtensionAPI;
   private state: VoiceState = { tag: "off" };
   private child: VoiceChild | undefined;
-  /** The durable worker host, unless `VOICE_WORKERS` selects single-session mode; one per call. */
-  private workers: WorkerHandle | undefined;
   private epoch = 0;
   private lastCtx: ExtensionContext | undefined;
   private pendingMute: boolean | undefined;
@@ -287,6 +290,8 @@ export class Voice {
     const p = prefix.trim().toLowerCase();
     if (!p) return [];
     return [
+      { value: "record", label: "record", description: "Record a conversation to your Desktop" },
+      { value: "enroll", label: "enroll", description: "Record a local voice profile for speaker filtering" },
       { value: "mute", label: "mute", description: `Mute ${AGENT_LABEL}'s mic` },
       { value: "unmute", label: "unmute", description: `Unmute ${AGENT_LABEL}'s mic` },
       { value: "stop", label: "stop", description: "Stop voice in this session" },
@@ -398,6 +403,15 @@ export class Voice {
 
   private apply(effect: Effect, ctx?: ExtensionContext): void {
     switch (effect.tag) {
+      case "openRecorder":
+      case "openEnrollment": {
+        const blocked = liveForeignOwner();
+        if (blocked) { ctx?.ui.notify(blocked, "warning"); return; }
+        const name = effect.tag === "openRecorder" ? "Pi Conversation Recorder" : "Pi Voice Setup";
+        try { openVoiceTool(name); }
+        catch (error) { ctx?.ui.notify(`Couldn’t open ${name}. ${String(error)}`, "error"); }
+        return;
+      }
       case "reapOrphans":
         this.reapJob = reapOrphans();
         return;
@@ -409,8 +423,6 @@ export class Voice {
       case "quitChild":
         this.requestTranscriptRender = undefined;
         this.epoch += 1;
-        this.workers?.quit();
-        this.workers = undefined;
         this.child?.quit();
         this.child = undefined;
         this.pendingMute = undefined;
@@ -448,11 +460,6 @@ export class Voice {
         return;
       case "sendSnapshot":
         this.child?.sendSnapshot(effect.id, JSON.parse(effect.payload));
-        return;
-      case "workerSpawn":
-      case "workerStop":
-      case "workerAsk":
-        applyWorkerEffect(effect, this.workers);
         return;
       case "abortWork":
         // ExtensionContext.abort() stops the agent operation in flight. The
@@ -532,12 +539,6 @@ export class Voice {
         if (this.epoch !== epoch) return;
         this.feed(event, this.lastCtx ?? ctx);
       }, history);
-      this.workers = startWorkersIfEnabled(
-        epoch,
-        (mine) => mine === this.epoch,
-        (event) => this.feed(event, this.lastCtx ?? ctx),
-        (line) => this.child?.note(line),
-      );
       if (this.pendingMute != null) this.child.setMuted(this.pendingMute);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);

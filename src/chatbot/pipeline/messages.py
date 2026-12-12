@@ -45,6 +45,11 @@ class VADAudio(PipelineMessage):
     turn_id: str | None = None
     turn_revision: int | None = None
     processing_delay_s: float = 0.0
+    endpoint_probability: float | None = None
+    silence_ms: float | None = None
+    owner_pauses_ms: tuple[int, ...] = ()
+    background: bool = False
+    owner_verified: bool = False
     created_at_s: float = Field(default_factory=perf_counter)
     # Silero active-speech ms for this utterance, not padded segment length.
     active_speech_ms: float | None = None
@@ -58,6 +63,7 @@ class Transcription(PipelineMessage):
 
     tag: Literal["transcription"] = "transcription"
     text: str
+    owner_verified: bool = False
     language_code: Optional[str] = None
     turn_id: str | None = None
     turn_revision: int | None = None

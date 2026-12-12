@@ -18,7 +18,7 @@ import { configDir, type VoiceHistoryTurn } from "./session.ts";
 export type TurnKind = "voice" | "work" | "progress";
 
 /** Startup-pack text budget in KB (override with VOICE_REPLAY_KB). */
-export const DEFAULT_REPLAY_KB = 16;
+export const DEFAULT_REPLAY_KB = 6;
 /**
  * Never replay more than this many messages (about half are yours, however large
  * VOICE_REPLAY_KB is). The backend keeps CHAT_SIZE user turns (100 under the launcher)
@@ -208,6 +208,10 @@ export function startupPack(
   for (const row of rowsNewestFirst) {
     if (isDelegationChatter(row)) continue;
     const text = row.text.trim();
+    // Some older voice replies contain unmarked model planning. Keep the
+    // original log intact but don't teach the next call to imitate it.
+    if (row.role === "assistant" && row.kind === "voice" &&
+        /^(?:<(?:think|analysis|reasoning)>|(?:so[, ]+)?the user (?:is|wants|asked|has|just|said|seems)\b)/i.test(text)) continue;
     if (!text) continue;
     if (window.length >= maxTurns) break;
     const cost = Buffer.byteLength(text, "utf8");

@@ -57,3 +57,22 @@ fi
 echo "Built $OUT"
 echo "Launch via Pi's /voice (opening by hand without stdin quits)."
 echo "Install in Applications: $HERE/install.sh --skip-build"
+
+# A separate Pi setup tool. The call client itself stays windowless.
+if [[ "$OUT" == "$ROOT/build/Voice.app" ]]; then
+  PI_ROOT="$ROOT/../../pi-voice"
+  SETUP="$PI_ROOT/build/Pi Voice Setup.app"
+  mkdir -p "$SETUP/Contents/MacOS"
+  cp "$PI_ROOT/setup/Info.plist" "$SETUP/Contents/Info.plist"
+  xcrun swiftc -sdk "$SDK" -target "$TARGET" -parse-as-library -O \
+    "$PI_ROOT/setup/EnrollmentWire.swift" "$PI_ROOT/setup/VoiceSetup.swift" -o "$SETUP/Contents/MacOS/PiVoiceSetup"
+  codesign --force --sign "$SIGNING_IDENTITY" "$SETUP"
+  echo "Built Pi Voice Setup. Open it with /voice enroll in Pi."
+  RECORDER="$PI_ROOT/build/Pi Conversation Recorder.app"
+  mkdir -p "$RECORDER/Contents/MacOS"
+  cp "$PI_ROOT/recorder/Info.plist" "$RECORDER/Contents/Info.plist"
+  xcrun swiftc -sdk "$SDK" -target "$TARGET" -parse-as-library -O \
+    "$PI_ROOT"/recorder/*.swift -o "$RECORDER/Contents/MacOS/PiRecorder"
+  codesign --force --sign "$SIGNING_IDENTITY" "$RECORDER"
+  echo "Built Pi Conversation Recorder. Open it with /voice record in Pi."
+fi

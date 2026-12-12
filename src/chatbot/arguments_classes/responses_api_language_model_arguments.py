@@ -9,6 +9,13 @@ class ResponsesApiLanguageModelHandlerArguments(LanguageModelBaseArguments):
         default="anthropic/claude-haiku-5.5",
         metadata={"help": "OpenRouter Responses API model name."},
     )
+    responses_api_base_url: str = field(
+        default="https://openrouter.ai/api/v1",
+        metadata={
+            "help": "OpenAI-compatible Responses API base URL. Point it at a local gateway "
+            "(e.g. magpie at http://127.0.0.1:3425/v1) to serve model_name from a local model."
+        },
+    )
     responses_api_stream: bool = field(
         default=True,
         metadata={

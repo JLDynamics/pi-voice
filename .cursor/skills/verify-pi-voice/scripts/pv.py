@@ -44,11 +44,6 @@ FIXTURE = {
 JOB_MARKER = re.compile(r"\[Pi voice job id: [^\]]+\]$")
 
 
-def durable_workers() -> bool:
-    """`PV_VIA=durable` drives the default product path, the parallel worker host. Anything else pins the single Pi session."""
-    return os.environ.get("PV_VIA") == "durable"
-
-
 def die(message: str) -> None:
     print(f"pv: {message}", file=sys.stderr)
     sys.exit(2)
@@ -879,10 +874,8 @@ class PiTerminal:
             VOICE_BIN=st["wrapper"],
             TERM="xterm-256color",
             PV_HISTORY_DUMP=str(proof.dir),
-            # Parallel workers are the default; a drive that asserts the job
-            # reaching Pi's own session must ask for that path explicitly.
-            # `PV_VIA=durable` opts a drive into the worker host instead.
-            **({} if durable_workers() else {"VOICE_WORKERS": os.environ.get("PV_WORKERS", "single")}),
+            # Jobs always run in Pi's own session now, so pin it explicitly.
+            **({"VOICE_WORKERS": os.environ.get("PV_WORKERS", "single")}),
         )
         argv = [
             "pi",
@@ -1071,25 +1064,24 @@ def drive_handoff_pi(run: Path, st: dict[str, Any], proof: Proof) -> None:
         )
         n, k = len(pi.entries()), pi.last_row()
         pi.type_line("Please have Pi list the files in the current working directory and tell me their names.")
-        if not durable_workers():
-            job = pi.wait_for(
-                lambda: next(
-                    (
-                        e
-                        for e in pi.entries()[n:]
-                        if e.get("type") == "message"
-                        and (e.get("message") or {}).get("role") == "user"
-                        and "[Pi voice job id:" in pi.text_of(e)
-                    ),
-                    None,
+        job = pi.wait_for(
+            lambda: next(
+                (
+                    e
+                    for e in pi.entries()[n:]
+                    if e.get("type") == "message"
+                    and (e.get("message") or {}).get("role") == "user"
+                    and "[Pi voice job id:" in pi.text_of(e)
                 ),
-                60,
-            )
-            proof.check(
-                "Pi receives the job message, marker last",
-                job and JOB_MARKER.search(pi.text_of(job)),
-                pi.text_of(job)[-200:] if job else None,
-            )
+                None,
+            ),
+            60,
+        )
+        proof.check(
+            "Pi receives the job message, marker last",
+            job and JOB_MARKER.search(pi.text_of(job)),
+            pi.text_of(job)[-200:] if job else None,
+        )
         final = pi.wait_for(
             lambda: next((d for d in pi.spoken_after(k) if re.search(r"readme|main|notes", d["text"], re.I)), None), 240
         )
@@ -1100,10 +1092,11 @@ def drive_handoff_pi(run: Path, st: dict[str, Any], proof: Proof) -> None:
             any(r[3] == "work" and r[4].startswith("[Pi handoff]") for r in rows),
             [r[4][:80] for r in rows],
         )
+        full_result = next((r[4] for r in rows if r[3] == "work" and r[4].startswith("[Pi result")), None)
         proof.check(
             "shared log stores the full [Pi result]",
-            any(r[3] == "work" and r[4].startswith("[Pi result") for r in rows),
-            "",
+            full_result is not None,
+            full_result[:200] if full_result else None,
         )
         journal = journal_events(run)
         proof.check(
@@ -1111,13 +1104,6 @@ def drive_handoff_pi(run: Path, st: dict[str, Any], proof: Proof) -> None:
             any(j.get("event") == "queued" for j in journal),
             [j.get("event") for j in journal],
         )
-        if durable_workers():
-            records = sorted((pi.cfg / "workers").glob("run-*/doc-*.jsonl"))
-            proof.check(
-                "worker host kept the job under the isolated config, not the real one",
-                bool(records),
-                [str(r.relative_to(pi.cfg)) for r in records[:3]],
-            )
         pi.stop_voice("call")
     finally:
         pi.save()

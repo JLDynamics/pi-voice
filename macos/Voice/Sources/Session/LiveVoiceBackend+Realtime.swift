@@ -167,6 +167,15 @@ extension LiveVoiceBackend {
                 onState?(.listening)
             }
 
+        case ListeningCue.event:
+            guard !closed, ListeningCue.allowed(muted: muted, talking: userSpeechActive,
+                replying: !activeResponseId.isEmpty || responseCreateRequested, playing: audio.isPlaying,
+                echoSafe: audio.supportsListeningCue),
+                let clip = json["audio"] as? String, !clip.isEmpty, clip.utf8.count <= 64000,
+                let buffer = pcm.playbackBuffer(base64: clip, dest: audio.playbackFormat)
+            else { return }
+            audio.playListeningCue(buffer)
+
         case "input_audio_buffer.turn_admitted":
             if let admission = parseTurnAdmission(json) {
                 handleTurnAdmission(admission)

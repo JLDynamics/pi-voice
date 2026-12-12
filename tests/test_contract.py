@@ -113,3 +113,20 @@ def test_pi_voice_prompt_names_contract_tools_and_channels() -> None:
     status_tag = channels["status"]
     assert f"{status_tag} is silent background progress" in prompt
     assert f"{status_tag} is silent background progress" in VOICE_PI_HANDOFF
+
+
+def test_listening_cue_is_an_opt_in_non_response_event(monkeypatch):
+    from chatbot.api.openai_realtime.service import ListeningAudioEvent, RealtimeService
+
+    monkeypatch.setenv("VOICE_LISTENING_CUES", "on")
+    cue = _load_contract()["listeningCue"]
+    event = ListeningAudioEvent(event_id="event", audio="AA==")
+    assert event.type == cue["type"] and cue["audio"] == "string"
+    service = RealtimeService()
+    conn = service.register()
+    assert not service._state(conn).listening_cues
+    update = service.parse_client_event(
+        {"type": "session.update", "session": {"type": "realtime", cue["option"]: True}}
+    )
+    assert service.handle_session_update(conn, update) is None
+    assert service._state(conn).listening_cues

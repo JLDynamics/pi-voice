@@ -180,7 +180,7 @@ class AudioHandler(RealtimeBaseHandler):
         """Handle VAD speech_stopped: record duration and emit stopped event."""
         if event.duration_s:
             self._state(conn_id).input_audio_duration_s = event.duration_s
-        return [
+        events: list[ServerEvent] = [
             InputAudioBufferSpeechStoppedEvent(
                 type="input_audio_buffer.speech_stopped",
                 event_id=self._next_event_id(),
@@ -188,6 +188,12 @@ class AudioHandler(RealtimeBaseHandler):
                 item_id=self._input_item_id(conn_id),
             )
         ]
+
+        if event.speaker_rejected:
+            # An owner onset was followed by a mixed segment. Release the
+            # client's thinking state without creating a transcript or reply.
+            events.append(self._service.make_error("Turn ignored (speaker)", "turn_ignored"))
+        return events
 
     # ── Outbound audio encoding ──────────────────
 

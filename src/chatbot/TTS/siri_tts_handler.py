@@ -20,6 +20,7 @@ that removal and running `uv sync`, not flipping a flag.
 
 from __future__ import annotations
 
+import base64
 import logging
 import os
 import pathlib
@@ -80,6 +81,57 @@ class SiriTTSHandler(BaseTTSHandler):
     """Stream Siri speech from the helper binary into the pipeline."""
 
     backend_name = "Siri"
+    _listening_audio: str | None = None
+
+    @property
+    def listening_audio(self) -> str | None:
+        # Warmup renders only the configured voice. Don't play that clip
+        # when a client has selected a different speaker.
+        return self._listening_audio if self.voice == self._configured_voice else None
+
+    @staticmethod
+    def _rate_for(voice: str) -> float:
+        # Nora runs particularly fast on this Mac. Other voices retain
+        # their native tempo unless the caller explicitly selects a rate.
+        default = 0.84 if voice == "Nora" else 1.0
+        try:
+            rate = float(os.getenv("SIRI_RATE", str(default)))
+        except ValueError:
+            return default
+        return rate if 0.65 <= rate <= 1.35 else default
+
+    @property
+    def speaking_rate(self) -> float:
+        return self._rate_for(self.voice)
+
+    @property
+    def phrase_gap_ms(self) -> int:
+        return 360 if self.voice == "Nora" and self.speaking_rate < 1.0 else 0
+
+    def warmup(self) -> None:
+        # Reuse the existing warmup render. No synthesis or model call
+        # happens during a listening pause.
+        self._listening_audio = None
+        try:
+            blocks = list(self._process("Hmm."))
+            if not blocks:
+                return
+            samples = np.concatenate(blocks).astype(np.float32)
+            active = np.flatnonzero(np.abs(samples) > 120)
+            if not active.size:
+                return
+            samples = samples[max(0, active[0] - 480) : active[-1] + 720]
+            if 0.14 * PIPELINE_SR <= samples.size <= 0.85 * PIPELINE_SR:
+                quiet = (samples * 0.36).astype("<i2")
+                self._listening_audio = base64.b64encode(quiet.tobytes()).decode("ascii")
+                logger.info("Listening sound ready (%.2fs)", samples.size / PIPELINE_SR)
+        except Exception as exc:
+            logger.warning("Siri warmup failed, skipping listening sounds: %s", exc)
+
+    # Voices this Mac does not have, learned from the first refusal. A client
+    # that re-requests one every session (Voice.app's default is en-US-F) would
+    # otherwise pay a `siri-tts voices` subprocess and a warning per spoken turn.
+    _missing_voices: frozenset[str] = frozenset()
 
     def setup(
         self,
@@ -92,7 +144,7 @@ class SiriTTSHandler(BaseTTSHandler):
         speculative_turns: SpeculativeTurnTracker | None = None,
         text_output_queue: Queue[TextEventItem] | None = None,
     ) -> None:
-        self.voice = voice
+        self._configured_voice = self.voice = voice
         self.timeout_s = float(timeout_s)
         self._resampler: Any = None
         # No weights are loaded here: the voices live in the OS, so there is
@@ -102,6 +154,10 @@ class SiriTTSHandler(BaseTTSHandler):
         self.binary = find_binary(binary)
         self._check_voice()
         self.warmup()
+
+    def on_session_end(self) -> None:
+        super().on_session_end()
+        self.voice = self._configured_voice
 
     def _check_voice(self) -> None:
         """Fail at startup on an unknown voice, not mid-conversation."""
@@ -124,6 +180,10 @@ class SiriTTSHandler(BaseTTSHandler):
             raise SiriTTSUnavailable(
                 f"Siri voice {self.voice!r} is not installed; available: {', '.join(sorted(installed))}"
             )
+        # Voice.app requests the stock voice on the first turn. Reuse the
+        # startup inventory instead of spawning another process before audio.
+        if installed and DEFAULT_VOICE not in installed:
+            self._missing_voices = self._missing_voices | {DEFAULT_VOICE}
         logger.info("Siri TTS ready (%s, %s)", self.voice, self.binary)
 
     def _generate(self, text: str, gen_kwargs: dict[str, Any]) -> Iterable[Any]:
@@ -134,6 +194,7 @@ class SiriTTSHandler(BaseTTSHandler):
         return self._stream(text, voice)
 
     def _stream(self, text: str, voice: str) -> Iterator[_Chunk]:
+        rate = self._rate_for(voice)
         command = [
             str(self.binary),
             "synthesize",
@@ -147,6 +208,7 @@ class SiriTTSHandler(BaseTTSHandler):
             "pcm",
             "-o",
             "-",
+            *(["--rate", str(rate)] if rate != 1.0 else []),
             "--",
             text,
         ]
@@ -212,6 +274,9 @@ class SiriTTSHandler(BaseTTSHandler):
             if output is not None and output.voice:
                 voice = str(output.voice)
         if voice and voice != self.voice:
+            if voice in self._missing_voices:
+                logger.debug("Staying on %s: %s is not installed on this Mac", self.voice, voice)
+                return
             try:
                 previous, self.voice = self.voice, voice
                 self._check_voice()
@@ -219,3 +284,4 @@ class SiriTTSHandler(BaseTTSHandler):
             except SiriTTSUnavailable as exc:
                 logger.warning("Keeping %s: %s", previous, exc)
                 self.voice = previous
+                self._missing_voices = self._missing_voices | {voice}

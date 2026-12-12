@@ -307,6 +307,15 @@ final class AudioEngine {
 
     var isPlaying: Bool { playback.isAudible }
 
+    var supportsListeningCue: Bool { headphones || voiceProcessingEnabled }
+
+    /// A short quiet cue must never trigger the first-reply microphone mute,
+    /// a playback-drained callback or a change in the conversation state.
+    func playListeningCue(_ buffer: AVAudioPCMBuffer) {
+        guard supportsListeningCue, !muted, !isPlaying, startPlayerIfRendering() else { return }
+        player.scheduleBuffer(buffer)
+    }
+
     func play(_ buffer: AVAudioPCMBuffer) {
         startPlayerIfRendering()
         let token = playback.enqueue()

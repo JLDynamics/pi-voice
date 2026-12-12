@@ -62,6 +62,7 @@ class BaseTTSHandler(BaseHandler[TTSIn, TTSOut]):
         self.speculative_turns = speculative_turns
         self.text_output_queue = text_output_queue
         self._failed_turn: tuple[str | None, int | None] | None = None
+        self._last_timed_stop: float | None = None
         self.model_name = model_name
         self.blocksize = int(blocksize)
 
@@ -137,6 +138,17 @@ class BaseTTSHandler(BaseHandler[TTSIn, TTSOut]):
         rtf = elapsed / audio_s if audio_s > 0 else 0.0
         logger.info("%s generated %.2fs of audio in %.2fs (RTF %.2f)", name, audio_s, elapsed, rtf)
 
+    @property
+    def phrase_gap_ms(self) -> int:
+        return 0
+
+    _previous_phrase: tuple[str | None, int | None, int | None] | None = None
+
+    def on_session_end(self) -> None:
+        self._previous_phrase = None
+        self._failed_turn = None
+        super().on_session_end()
+
     def _coalesce(self, current: TTSInput) -> str:
         parts = [current.text.strip()] if current.text.strip() else []
         if not hasattr(self.queue_in, "mutex"):
@@ -162,6 +174,7 @@ class BaseTTSHandler(BaseHandler[TTSIn, TTSOut]):
         name = self.backend_name
         tracker = self.speculative_turns
         if isinstance(tts_input, EndOfResponse):
+            self._previous_phrase = None
             self._failed_turn = None
             if not tracker or tracker.is_latest(tts_input.turn_id, tts_input.turn_revision):
                 yield AUDIO_RESPONSE_DONE
@@ -179,12 +192,21 @@ class BaseTTSHandler(BaseHandler[TTSIn, TTSOut]):
             return
         console.print(f"[green]ASSISTANT: {text}")
         try:
-            first = True
             produced = 0
+            key = (*turn_key, tts_input.cancel_generation)
             for audio in self._process(text):
-                if first and tts_input.speech_stopped_at_s is not None:
-                    logger.info("Speech stopped to first audio: %.3fs", perf_counter() - tts_input.speech_stopped_at_s)
-                    first = False
+                if produced == 0:
+                    if self._previous_phrase == key and self.phrase_gap_ms:
+                        # Queue silence only between separately synthesized
+                        # phrases. Never sleep the worker or pad the first word.
+                        blocks = round(self.phrase_gap_ms * self.PIPELINE_SR / 1000 / self.blocksize)
+                        for _ in range(blocks):
+                            yield np.zeros(self.blocksize, dtype=np.int16)
+                    self._previous_phrase = key
+                stopped = tts_input.speech_stopped_at_s
+                if stopped is not None and stopped != self._last_timed_stop:
+                    logger.info("Speech stopped to first audio: %.3fs", perf_counter() - stopped)
+                    self._last_timed_stop = stopped
                 produced += int(getattr(audio, "size", len(audio)))
                 yield audio
             if produced <= self.blocksize and len(text) > 80:

@@ -3,7 +3,9 @@ import subprocess
 
 import numpy as np
 import pytest
+from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
 
+from chatbot.pipeline.messages import TTSInput
 from chatbot.TTS.siri_tts_handler import (
     MODEL_SR,
     PIPELINE_SR,
@@ -23,7 +25,7 @@ martha     en-GB      0        siri    no         com.apple.speech.synthesis.voi
 
 def _handler(voice="en-US-F"):
     handler = object.__new__(SiriTTSHandler)
-    handler.voice = voice
+    handler._configured_voice = handler.voice = voice
     handler.timeout_s = 5.0
     handler.binary = pathlib.Path("/fake/siri-tts")
     handler._resampler = None
@@ -65,6 +67,36 @@ def test_only_installed_voices_are_offered_in_the_error(monkeypatch):
     message = str(excinfo.value)
     assert "aaron" in message and "en-US-F" in message
     assert "martha" not in message, "martha is not installed, so it is not a usable suggestion"
+
+
+def test_a_missing_voice_is_not_rechecked_every_turn(monkeypatch):
+    """Voice.app asks for its default voice every session. A voice this Mac
+    lacks must cost one check — not one subprocess and one warning per turn."""
+    calls = []
+    voices_table = """NAME   LANGUAGE   VERSION  ENGINE  INSTALLED  ASSET KEY
+Nora   en-US      5068     siri    yes        en-US:natural:female:Nora:premium:5068
+aaron  en-US      0        siri    yes        en-US:fmvoice:male:aaron:premium:0
+"""
+
+    def fake_run(*args, **kwargs):
+        calls.append(args[0])
+        return subprocess.CompletedProcess(args[0], 0, stdout=voices_table, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    handler = _handler("Nora")
+    handler._check_voice()
+    assert len(calls) == 1
+
+    def ask(voice):
+        return TTSInput(text="hi", response=RealtimeResponseCreateParams(audio={"output": {"voice": voice}}))
+
+    handler._apply_voice(ask("en-US-F"))
+    assert handler.voice == "Nora"
+    handler._apply_voice(ask("en-US-F"))
+    assert len(calls) == 1, "the refusal is remembered; no second subprocess"
+    handler._apply_voice(ask("aaron"))
+    assert handler.voice == "aaron", "an installed voice still switches"
+    assert len(calls) == 2
 
 
 def test_the_resampler_maps_48k_to_the_pipeline_rate():
@@ -122,12 +154,20 @@ needs_binary = pytest.mark.skipif(
 )
 
 
+@pytest.fixture(scope="module")
+def installed_voice():
+    table = subprocess.check_output([str(BINARY), "voices", "--available"], text=True, timeout=30)
+    voices = [line.split()[0] for line in table.splitlines()[1:] if "yes" in line.split()]
+    assert voices, "No installed Siri voices"
+    return "en-US-F" if "en-US-F" in voices else voices[0]
+
+
 @needs_binary
-def test_the_binary_streams_pcm_for_a_real_voice():
+def test_the_binary_streams_pcm_for_a_real_voice(installed_voice):
     """The contract the handler depends on: PCM on stdout, 48 kHz, 16-bit mono."""
     handler = _handler()
     handler.binary = BINARY
-    chunks = list(handler._stream("Testing one two three.", "en-US-F"))
+    chunks = list(handler._stream("Testing one two three.", installed_voice))
 
     assert chunks, "no audio came back"
     audio = np.concatenate([c.audio for c in chunks])
@@ -137,10 +177,10 @@ def test_the_binary_streams_pcm_for_a_real_voice():
 
 
 @needs_binary
-def test_the_binary_speaks_text_starting_with_a_dash():
+def test_the_binary_speaks_text_starting_with_a_dash(installed_voice):
     handler = _handler()
     handler.binary = BINARY
-    chunks = list(handler._stream("- The rest is spoken.", "en-US-F"))
+    chunks = list(handler._stream("- The rest is spoken.", installed_voice))
     assert sum(chunk.audio.size for chunk in chunks) > MODEL_SR * 0.5
 
 
@@ -151,3 +191,26 @@ def test_an_unknown_voice_does_not_hang_or_yield_garbage():
     chunks = list(handler._stream("hello", "no-such-voice-xyz"))
 
     assert sum(c.audio.size for c in chunks) == 0, "a bad voice must yield silence, not noise"
+
+
+def test_conversation_tempo_is_voice_specific_and_bounded(monkeypatch):
+    monkeypatch.delenv("SIRI_RATE", raising=False)
+    nora = _handler("Nora")
+    assert nora.speaking_rate == 0.84 and nora.phrase_gap_ms == 360
+    assert _handler().speaking_rate == 1 and _handler().phrase_gap_ms == 0
+    for invalid in ("nan", "1.9", "bad"):
+        monkeypatch.setenv("SIRI_RATE", invalid)
+        assert nora.speaking_rate == 0.84
+    monkeypatch.setenv("SIRI_RATE", "1")
+    assert nora.speaking_rate == 1 and nora.phrase_gap_ms == 0
+
+
+def test_session_voice_cannot_leak_into_the_next_calls_tempo_or_cue(monkeypatch):
+    monkeypatch.delenv("SIRI_RATE", raising=False)
+    handler = _handler("Nora")
+    handler._listening_audio = "AA=="
+    handler.voice = "aaron"
+    assert handler.speaking_rate == 1 and handler.listening_audio is None
+    handler.on_session_end()
+    assert handler.voice == "Nora"
+    assert handler.speaking_rate == 0.84 and handler.listening_audio == "AA=="

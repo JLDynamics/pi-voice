@@ -76,6 +76,7 @@ class VADIterator:
     def reset_states(self) -> None:
         self.model.reset_states()
         self.triggered = False
+        self.frame_active = False
         self.temp_end = 0
         self.current_sample = 0
         self.buffer = []
@@ -165,7 +166,8 @@ class VADIterator:
 
         speech_prob = self.model(x, self.sampling_rate).item()
 
-        if (speech_prob >= self.threshold) and not self.triggered:
+        self.frame_active = speech_prob >= (self.threshold - 0.15 if self.triggered else self.threshold)
+        if self.frame_active and not self.triggered:
             self.triggered = True
             self.prefix_buffer = list(self._pre_speech_buffer)
             self._prefix_samples = sum(self._num_samples(chunk) for chunk in self.prefix_buffer)
@@ -185,13 +187,13 @@ class VADIterator:
             self.buffer.append(x)
             self._buffer_samples += window_size_samples
             self.compact_if_needed()
-            if speech_prob >= self.threshold - 0.15:
+            if self.frame_active:
                 self.active_speech_samples += window_size_samples
                 if self.temp_end:
                     self.temp_end = 0
                     return None
 
-            if speech_prob < self.threshold - 0.15:
+            if not self.frame_active:
                 if not self.temp_end:
                     self.temp_end = self.current_sample
                 if self.current_sample - self.temp_end < self.min_silence_samples:

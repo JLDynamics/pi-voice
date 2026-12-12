@@ -55,15 +55,21 @@ The launch scripts read secrets from `~/.config/chatbot/env` (or `CHATBOT_ENV`),
 | `STT_LOCALE` | `en-US` | Transcription locale, e.g. `en-GB`, `en-AU`, `ja-JP`, `fr-FR`. The engine has no auto-detect, so this fixes the spoken language |
 | `TTS` | `siri` | TTS backend: `siri` (Apple's Siri voices, the only voice) |
 | `SIRI_VOICE` | `en-US-F` | Siri voice name; `siri-tts voices --available` lists what this Mac has installed |
+| `SIRI_RATE` | `0.84` for Nora, otherwise `1.0` | Speech speed multiplier from 0.65 to 1.35. Set to 1.0 for native speed. Slower Nora adds a short pause between separately streamed phrases. |
 | `SIRI_TTS_BIN` | `~/.local/bin/siri-tts` | Path to the siri-tts binary |
 | `MODEL` | `anthropic/claude-haiku-5.5` | OpenRouter Responses API model ID |
+| `LLM_BASE_URL` | `https://openrouter.ai/api/v1` | OpenAI-compatible Responses API base URL. Point it at a local gateway (e.g. magpie, `http://127.0.0.1:3425/v1`) to serve `MODEL` from a local model; a non-OpenRouter endpoint runs without an API key |
 | `PORT` | `8766` | Realtime backend port for a manual `./run-browser.sh`; Voice.app always connects to 8766 unless `voice.wsUrl` is set |
-| `VAD_MIN_SILENCE_MS` | `2000` | Silence (ms) before a spoken turn is considered finished. Higher keeps pauses inside one turn instead of splitting it; lower answers faster after you truly stop |
+| `VAD_MIN_SILENCE_MS` | `800` | Silence (ms) before a spoken turn is considered finished. Higher keeps pauses inside one turn instead of splitting it; lower answers faster after you truly stop |
+| `VOICE_LISTENING_CUES` | `on` | Set to `off` for silent listening during thinking pauses. |
+| `VOICE_THINKING_PAUSE_MS` | `5500` | Upper limit on the predicted English pause in milliseconds, including initial silence and transcription. Set to 0 to disable adaptive timing. Maximum 8000. |
+| `VOICE_BACKGROUND` | `off` | Set to `on` with speaker verification to enable temporary on-device captions of unmatched speech. |
 | `VAD_THRESH` | `0.6` | VAD confidence threshold; higher = fewer false voice triggers |
 | `VAD_MIN_SPEECH_MS` | `384` | Sustained speech (ms) before a user turn / barge-in is confirmed. Raise to soften barge-in (so brief noises or the assistant's own echo don't cut a reply) |
 | `VAD_SPEECH_PAD_MS` | `500` | Audio padding (ms) prepended to detected speech |
 | `VAD_SHORT_SEGMENT_MERGE_MS` | `0` | Stitching window (ms) for adjacent sub-threshold speech fragments |
 | `CHAT_SIZE` | `100` | Maximum message history retained in the conversation |
+| `VOICE_REPLAY_KB` | `6` | Recent history text in KB sent when Pi starts a call. Set this in Pi's environment. The full log stays on disk. |
 | `BATCH_SENTENCES` | `3` | Sentence batch size for streaming TTS synthesis |
 | `REASONING_EFFORT` | `low` | OpenRouter reasoning effort (`none`, `minimal`, `low`, `medium`, `high`) |
 | `VOICE_BIN` | `macos/Voice/build/Voice.app/Contents/MacOS/Voice` | Path to the Voice binary launched by pi-voice |
@@ -79,15 +85,82 @@ Pi's normal terminal settings apply. Pi's bundled renderer (reviewed for Pi 0.87
 
 Under Pi, Voice.app publishes three tools: `spawn_thinking`, `check_thinking`, and `stop_thinking`. Agent has no bash tool in that configuration. Casual chat stays with Agent. Files, the shell, research, PDFs, code changes, what is on screen, and computer use (click, type, forms, navigation) go to the open Pi session through `spawn_thinking`. Pi captures the frontmost window with `screencapture` and uses its own computer-use tools. The terminal that launches Pi may need Screen Recording and Accessibility permission. `spawn_thinking` takes an optional `effort` (`off`/`minimal`/`low`/`medium`/`high`): how hard Pi thinks on that job. Omitted means `off`, the fast path a waiting caller wants; the voice model spends `high` only when you ask it to think hard. A second call while Pi is busy redirects that task; the latest brief wins. `check_thinking` is the read-only coordination verb: it answers "how is it going" or "what has it found so far" from Pi's live session (phase, elapsed time, the tools still running, and the start of Pi's answer) without steering, aborting, or settling anything. Progress is pushed as silent `[STATUS]` context — on every tool transition, not only on a timer — and is never spoken. The answer arrives as `[FINAL]` and Agent speaks that. Agent does not poll. `stop_thinking` cancels the current job and leaves the call up. `/voice stop` ends the call.
 
-**Parallel workers.** By default the jobs run on `@earendil-works/pi-durable` instead of the single Pi session: one worker host (`pi-voice/src/worker/host.mjs`) keeps a conversation per job, each with its own model, tools and thinking level, so a second brief starts a second job rather than steering the first away. This is what Codex gets from `create_thread`. `VOICE_WORKERS=single` falls back to the old behaviour (one job at a time, a new brief replaces the running one) and is the escape hatch if the host cannot start; the extension then warns and uses the single session by itself. Workers never ask permission — a background job has nobody to prompt. They carry a limit instead: `VOICE_WORKER_SANDBOX=workspace-write` (the default) lets them read anywhere and write only inside the project, `read-only` refuses every write, and `unrestricted` disables the check. File writes are refused by the tool with a spoken reason; `bash` runs under `sandbox-exec` so a shell cannot step outside either. Add roots with `VOICE_WORKER_WRITE_ROOTS=/a:/b`. Workers carry Pi's own text tools (`bash`, `read`, `write`, `edit`, `grep`, `ls`, `find`), plus `skill` (list or load an installed skill) and `screenshot` (capture the frontmost window as an image), so a brief written for the session behaves in a worker. They run on **the model your Pi session is configured with** (`settings.json` + `models.json`), read the project's `AGENTS.md` and `CLAUDE.md`, and take credentials from `~/.config/chatbot/env` like the rest of the stack — the same things Codex gives a worker thread. `VOICE_WORKER_PROVIDER`/`VOICE_WORKER_MODEL` pin something else. Override the config location with `PI_HOME`. Prove it with `node scripts/verify-durable-workers.mjs --jobs 4`. Job state is persisted per run under `~/.config/pi-voice/workers/` (JSONL), so a finished job stays readable and survives the process. A host that dies mid-job is recovered: the next host reopens the unfinished run and resumes that job (`VOICE_WORKER_RESUME=<dir>`, or `none` to start fresh), reporting `resumed after a restart`. At most 2 jobs resume at once, and a job already resumed twice is reported failed instead of retried forever.
-
-**About `pi-durable`.** It is Pi's own package, published from the Pi repository (`earendil-works/pi`) alongside `pi-ai`, not a third-party library. Pi marks it Experimental: its API can change between releases without notice, so `pi-voice/src/worker/package.json` pins it exactly (`1.3.0`) rather than a range. To upgrade, change the pin (and `pi-ai`/`chord` with it), run `npm install` in `pi-voice/src/worker`, then rerun `node --test 'pi-voice/src/*.test.ts' 'pi-voice/src/worker/*.test.ts'`, `node scripts/verify-durable-workers.mjs --jobs 4` and the `pv.py drive` checks before committing. Check the Pi changelog first for renamed APIs.
+**One job at a time.** Jobs run in the single Pi session: a new brief steers the running one rather than starting a second job, and `check_thinking` answers from Pi's own session. The extension used to hand jobs to a `@earendil-works/pi-durable` worker host that ran N jobs in parallel; that path was removed because it carried a second copy of the agent loop, a second model and tool configuration, and a second place for state to live. `VOICE_WORKERS` remains only as a compatibility variable: `single`/`steer`/`pi`/`off` all describe the behaviour now, and nothing reads it to change what happens.
 
 Voice and Pi share one conversation log per thread (`~/.config/pi-voice/history-<id>.sqlite`). The folder you start in only chooses which thread opens; `/voice resume` lists threads by id. Starting `/voice` rebuilds a dated background pack (`Latest` and `Previous`) and warns that it may be stale. Each `spawn_thinking` brief includes that pack, and the full Pi answer is stored in the log, not only the short excerpt Agent speaks. Stopping `/voice` saves any leftover transcript into the same log.
 
 To try this branch: check it out, build Voice (`bash macos/Voice/scripts/build.sh`), start Pi from this worktree with `pi-voice/` loaded, and run `/voice`. Say something you can answer from the conversation (Agent should answer), then ask it to read a file, look something up, or say what is on your screen (it should call `spawn_thinking` and stay mostly quiet until a status or final update). Asking it to click or type is the same handoff. Say "stop" to cancel the job without ending voice, or `/voice stop` to hang up. Start `/voice` again and the earlier exchange should come back as dated background, not as a new question. A muted mic drops a new handoff (`dropped`) and does not start Pi.
 
 The server-side `bash` research tool still exists for clients that publish it (e.g. `scripts/verify-voice.py --research`) and runs under a macOS `sandbox-exec` profile: file writes only in temp dirs and no connections to this Mac (localhost). Literal private-network URLs are refused, but a `curl -L` redirect to one is not. No client-side tools remain.
+
+## Speaker gate (experimental)
+
+Use `/voice enroll` in Pi to set up a local voice profile. The gate is off by default. It uses Silero to find speech and CAM++ via sherpa-onnx to check who spoke. Only the speaker profile is saved by the gate.
+
+One-time setup (optional extras, not repo dependencies):
+
+```bash
+uv pip install sherpa-onnx
+mkdir -p ~/.cache/speaker-gate && curl -SL -o ~/.cache/speaker-gate/3dspeaker_campplus_sv_en_voxceleb_16k.onnx \
+  https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_campplus_sv_en_voxceleb_16k.onnx
+```
+
+**Record in Pi Voice Setup**
+
+1. End your call with `/voice stop`. Run `/voice enroll` in Pi, or open **Pi Voice Setup.app** under `pi-voice/build`. The standard Voice build produces both apps.
+2. Turn off the TV and click **Start recording**. Allow microphone access if prompted. Wait for **Recording** and read the passage at your usual pace and distance.
+3. The mic stops after 20 seconds of consistent speech. Repeat a paragraph if the progress bar needs more speech. Click **Save voice profile** to replace the old profile and enable filtering for your next `/voice` call. Closing before saving or choosing **Discard and retry** leaves the previous profile alone.
+
+The setup tool uses the same processed microphone path as a call. It writes only a speaker profile, keeps audio in memory, and sends no speech to a chat model. The older `scripts/enroll-voice-gui.py` command opens the same setup tool.
+
+**Alternate enrollment during a call** automatically saves when enough speech is collected. Start with port 8766 free and run this from the project in a separate terminal.
+
+```bash
+SPEAKER_GATE=enroll ./run-browser.sh
+```
+
+Start `/voice` in Pi and speak naturally at your usual distance. Keep the TV off and other people quiet until the log says `enrollment complete`. Allow roughly 30–60 seconds. The assistant answers normally while enrolling. Check progress and subsequent decisions with this command in another terminal.
+
+```bash
+tail -f /tmp/chatbot-server.log | grep --line-buffered 'speaker gate:'
+```
+
+The gate waits for ten consistent two-second samples of active speech in the same call. Pauses and repeated audio from earlier revisions do not count. A successful enrollment replaces `~/.config/chatbot/owner-profile.npz` and enables filtering immediately. After `/voice stop`, use Ctrl+C in the launcher terminal. With `SPEAKER_GATE=on` saved, future calls start normally. You can also put `export SPEAKER_GATE=enroll` in the config once. Successful enrollment switches that line to `on`.
+
+**Re-enroll profiles made before this change.** Older profiles can include silence and duplicate audio. Use the same mic and distance as you will during calls. The optional raw-mic CLI (`scripts/enroll-voice.py`, requires `sounddevice` for capture) bypasses the Mac's live echo cancellation and can yield different scores.
+
+The first speaker check waits for 1.28 seconds of active speech before allowing an interruption. Brief commands wait for the end of speech. Longer segments require a strict majority of up to four sampled windows. A rejected voice won't start a turn on its own. If the owner starts a turn and another voice takes over, the early interruption can already have happened. The gate cannot separate simultaneous voices or detect a recording of the owner. Loud overlap may cause missed turns.
+
+The default cosine cutoff for new profiles is 0.60. Compare logged owner and background scores in your room before using `SPEAKER_GATE_THRESHOLD` to override it. Lower values accept more speech from everyone. `SPEAKER_GATE_MODEL` and `SPEAKER_GATE_PROFILE` override the file paths. Missing profiles, unavailable embeddings, very quiet segments and fragments under 384 ms pass through unverified. This feature is unsuitable for authentication.
+
+### Pauses and background speech
+
+In English, Pi estimates when you’ll continue from your phrasing, restarts and the sound of your voice. With speaker verification on, it learns the length of your pauses as you talk. Only the last 24 verified pauses from the current call count. A lone “um” gets no reply. An unfinished thought such as “I was going to…” gets up to 5.5 seconds by default. A clear question or “that’s all” signals you’re ready for a reply.
+
+After ten seconds of verified English speech, you might hear a soft “hmm” during a pause in an unfinished thought. Keep talking when you’re ready. The sound means Pi is listening. It leaves your turn open and stays out of the conversation history. It plays at most once per turn, at least 45 seconds apart, with headphones or Mac voice processing enabled.
+
+Pi can start drafting while it listens. If speech resumes, the answer waits briefly for speaker verification. Your continuation replaces the draft. A rejected background voice lets the answer through. Adjust `VOICE_THINKING_PAUSE_MS` in `~/.config/chatbot/env` for the next call. Speaker verification and generating the answer can take additional time.
+
+To enable background captions, put `export VOICE_BACKGROUND=on` in the same file and start a new call with your enrolled voice. Let others know when transcription is active. Ask aloud “What did you hear in the background?” or “What did the people in the video say?” Pi reads a short excerpt after your voice matches. It cannot tell a person in the room from a video, and the Mac's echo cancellation can suppress computer audio before it reaches Pi.
+
+The local speech recognizer processes rejected speech separately. It can keep up to 12 captions in memory for the current connection. Readback uses up to 65 words from the latest three captions within the last three minutes. Continuous speech uses up to the last 30 seconds per segment. Busy periods can drop captions. Captions cannot run tools or start replies. Unrequested captions stay out of chat history and model requests. A requested readback is an ordinary spoken reply and may appear in logs, Pi history and later replay. Set `export VOICE_BACKGROUND=off` to disable the feature.
+
+To run the synthetic speaker regression on macOS, use the following command. It starts and cleans up an isolated backend, uses a disposable profile and checks real WebSocket events without opening the mic. The backend still uses the configured model endpoint on startup.
+
+```bash
+.venv/bin/python .cursor/skills/verify-pi-voice/scripts/speaker_probe.py
+```
+
+## Record a reference conversation
+
+Run `/voice record` in Pi outside a call or open **Pi Conversation Recorder.app** in `pi-voice/build`. The usual Voice build creates the recorder. This tool runs independently of calls and keeps your speaker profile unchanged.
+
+1. Open ChatGPT. Choose **Mic + ChatGPT app** for the desktop app or **Mic + All Mac audio** for the browser. The latter includes other audible apps and notifications. Use headphones to keep the voices separate. For a phone on speaker, choose **Microphone only**.
+2. Click **Start recording**. Allow microphone and Desktop access if requested. Mac audio also needs Screen & System Audio Recording access. If macOS asks for a restart, reopen the recorder.
+3. Wait for **Recording** and check that each meter moves when that side speaks. If the app meter stays quiet, use **All Mac audio** after silencing other apps. Talk naturally for a few minutes. Let anyone nearby know before recording.
+4. Click **Stop & Save**. Use **Play recording** or **Show in Finder** to check the timestamped `Pi Conversation … .wav` on your Desktop. The left channel is your mic and the right is Mac audio. Microphone-only files are mono. The recorder saves audio only and makes no network requests. Desktop files may sync through iCloud if enabled.
+
+For a local transcript and estimated timing, see [conversation analysis](scripts/README.md#conversation-analysis).
 
 ## Optional tools
 
@@ -100,7 +173,7 @@ uv run ruff check src tests .cursor/skills
 uv run ruff format --check src tests .cursor/skills
 uv run mypy src
 uv run pytest -q
-node --test 'pi-voice/src/*.test.ts' 'pi-voice/src/worker/*.test.ts'
+node --test 'pi-voice/src/*.test.ts'
 bash macos/Voice/scripts/test.sh
 uv run python scripts/verify-voice.py --research   # live bash/curl research, services must be up
 ```

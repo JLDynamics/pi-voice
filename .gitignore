@@ -251,3 +251,15 @@ cover/
 
 # Pi session exports (personal conversations)
 pi-session-*.html
+
+# Local Pi voice recordings, speaker profiles and session data
+*.wav
+*.aiff
+*.pcm
+*.m4a
+*.npz
+history-*.sqlite*
+pi-voice.*.stderr.log
+voice-history*.json
+.env.local
+.env.*.local

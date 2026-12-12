@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key><string>PiRecorder</string>
+    <key>CFBundleIdentifier</key><string>dev.jldynamics.PiConversationRecorder</string>
+    <key>CFBundleName</key><string>Pi Conversation Recorder</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Record your side of the conversation in a WAV file on your Desktop.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>Record the other side of the conversation on a separate audio channel.</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Capture audio from the selected source. No screen images or video are saved.</string>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>Save the recorded conversation to your Desktop.</string>
+</dict>
+</plist>

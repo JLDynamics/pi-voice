@@ -4,6 +4,7 @@ import Foundation
 struct RuntimeTests {
     @MainActor
     static func main() async throws {
+        try RecorderTests.run()
         let standardVoice = URL(string: "ws://127.0.0.1:8766/v1/realtime")!
         check(LocalServiceStarter.manages(voice: standardVoice))
         check(!LocalServiceStarter.manages(voice: URL(string: "wss://example.com/v1/realtime")!))
@@ -509,6 +510,27 @@ struct RuntimeTests {
             check(false, "Failed to load contracts/pi-voice.json at \(contractURL.path)")
             return
         }
+
+        let cue = json["listeningCue"] as? [String: Any]
+        check(cue?["option"] as? String == ListeningCue.option)
+        check(cue?["type"] as? String == ListeningCue.event)
+        for mask in 0..<32 {
+            check(ListeningCue.allowed(muted: mask & 1 != 0, talking: mask & 2 != 0,
+                replying: mask & 4 != 0, playing: mask & 8 != 0, echoSafe: mask & 16 != 0) == (mask == 16))
+        }
+        guard let enrollment = json["enrollment"] as? [String: Any],
+              let samples = enrollment["updates"] as? [[String: Any]],
+              let sampleData = try? JSONSerialization.data(withJSONObject: samples),
+              let updates = try? JSONDecoder().decode([EnrollmentUpdate].self, from: sampleData) else {
+            check(false, "Pi Voice Setup cannot decode the enrollment contract")
+            return
+        }
+        check(enrollment["saveLine"] as? String == EnrollmentUpdate.saveLine, "enrollment save line changed")
+        check(enrollment["workerFlag"] as? String == EnrollmentUpdate.workerFlag, "enrollment worker flag changed")
+        check(updates.map { $0.state } == [.recording, .ready, .saved, .error], "enrollment states changed")
+        check(updates.first?.seconds != nil && updates.first?.target != nil && updates.first?.level != nil,
+              "enrollment progress fields missing")
+        check(updates.last?.message != nil, "enrollment error description missing")
 
         var enums: [String: [String]] = [:]
         for (k, v) in rawEnums where !k.hasPrefix("_") {
@@ -1096,16 +1118,6 @@ struct RuntimeTests {
         let fresh = PiJobTracker.handoffAck(id: "a1", steering: false)
         check((fresh["status"] as? String) == "started")
         check((fresh["id"] as? String) == "a1")
-        // Parallel workers: a second brief runs alongside, so the ack must not
-        // claim the earlier task was replaced.
-        let alongside = PiJobTracker.handoffAck(id: "a3", steering: true, parallel: true)
-        check((alongside["status"] as? String) == "started_alongside")
-        let alongsideNote = (alongside["note"] as? String) ?? ""
-        check(alongsideNote.contains("alongside"))
-        check(alongsideNote.contains("do not say anything was replaced"))
-        for banned in ["replaced the", "has been replaced", "cancelled"] {
-            check(!alongsideNote.lowercased().contains(banned), "parallel ack must not say \(banned)")
-        }
         // The single-session ack is unchanged: there, the brief really does replace.
         let steer = PiJobTracker.handoffAck(id: "a2", steering: true)
         check((steer["status"] as? String) == "steering")
@@ -1187,6 +1199,7 @@ struct RuntimeTests {
         check((runSnap["elapsed_s"] as? Int) == 30)
         check((runSnap["running"] as? [String]) == ["read", "grep"])
         check(((runSnap["note"] as? String) ?? "").contains("Do not call stop_thinking"), "a running snapshot must not invite a cancel")
+        check(((runSnap["note"] as? String) ?? "").contains("Do not call check_thinking again"), "a running snapshot must not invite a re-poll")
         check((runSnap["outcome"] as? String) == "working")
         check(running.hasActive, "a snapshot read must not settle the job")
 

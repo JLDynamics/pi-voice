@@ -56,6 +56,7 @@ class TranscriptionNotifier(BaseHandler[STTOut, LLMIn]):
             self.text_output_queue.put(
                 TranscriptionCompletedEvent(
                     transcript=transcript,
+                    owner_verified=isinstance(transcription, Transcription) and transcription.owner_verified,
                     language_code=language_code,
                     turn_id=turn_id,
                     turn_revision=turn_revision,

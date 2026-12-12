@@ -31,8 +31,7 @@ uv run python -c "import nltk; nltk.download('punkt_tab')"  # required for local
 uv run pytest -q
 uv run pytest tests/test_text_prompt.py::test_text_prompt_keeps_persona_in_session_prompt -q   # single test
 
-(cd pi-voice/src/worker && npm ci --ignore-scripts)   # worker tests import pi-ai
-node --test 'pi-voice/src/*.test.ts' 'pi-voice/src/worker/*.test.ts'   # pi-voice extension tests (Node ≥22.18 strips types)
+node --test 'pi-voice/src/*.test.ts'   # pi-voice extension tests (Node ≥22.18 strips types)
 (cd pi-voice && npm ci --ignore-scripts && npm run typecheck)   # tsc against pinned Pi 1.1.0 types; CI runs it
 bash macos/Voice/scripts/test.sh       # Swift runtime tests (swiftc, no Xcode project); use check(), never assert()
 bash macos/Voice/scripts/build.sh      # build macos/Voice/build/Voice.app
@@ -47,7 +46,7 @@ CI (`macos-14`): runs Python checks installed with `uv sync --frozen --no-defaul
 
 Read the linked doc before changing that area; these are the load-bearing rules.
 
-- **Backend pipeline** — [`docs/architecture/backend.md`](docs/architecture/backend.md). `s2s_pipeline.py` wires six `BaseHandler` threads with `queue.Queue` (mic → VAD → STT → notifier → LLM → output processor → Siri TTS). Threads plus queues, not async. New stages subclass `BaseHandler`; new STT/TTS goes through `backend_registry.py`. `run-openrouter.sh` is the real launcher and holds the tuning defaults.
+- **Backend pipeline** — [`docs/architecture/backend.md`](docs/architecture/backend.md). `s2s_pipeline.py` wires six `BaseHandler` threads with `queue.Queue` (mic → VAD → STT → notifier → LLM → output processor → Siri TTS). The optional speaker gate (`pipeline/speaker_gate.py`, enabled with `SPEAKER_GATE=on`) verifies active speech inside VAD before interruption or STT. Threads plus queues, not async. New stages subclass `BaseHandler`; new STT/TTS goes through `backend_registry.py`. `run-openrouter.sh` is the real launcher and holds the tuning defaults.
 - **Cancellation and turn-taking** (same doc; most bugs live here): `CancelScope` generations, `SpeculativeTurnTracker` revisions, `TurnAdmission` as the only interruption authority, and `flush_turn_queues` shared by barge-in and `response.cancel`. Full duplex: echo is handled by AEC plus VAD, not by muting.
 - **Realtime service** (`api/openai_realtime/`) emulates the OpenAI Realtime API on `/v1/realtime`, with `/health` and `/v1/usage`. One client at a time. `SESSION_END` drain and quarantine rules are in the doc.
 - **Server tools:** `bash` is the only one, screened and run under `sandbox-exec`. No client-side tools and no `:7860` sidecar. Pi owns web reading and memory, so do not add a second local service.

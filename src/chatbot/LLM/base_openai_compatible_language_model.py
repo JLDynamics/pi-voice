@@ -35,6 +35,7 @@ from chatbot.LLM.sentence_batcher import SentenceBatcher
 from chatbot.LLM.server_tools import MAX_TOOL_ROUNDS, TOOL_TIME_BUDGET_S, ServerToolExecutor
 from chatbot.LLM.text_prompt import build_text_system_prompt
 from chatbot.LLM.utils import remove_unspeechable, resolve_auto_language
+from chatbot.LLM.voice_output import PlanningDetected, voice_events
 from chatbot.LLM.voice_prompt import build_voice_system_prompt
 from chatbot.pipeline.cancel_scope import CancelScope
 from chatbot.pipeline.handler_types import LLMIn, LLMOut
@@ -55,6 +56,9 @@ WARMUP_MAX_RETRIES = 6
 # read timeout without ever emitting a TextDelta. After this many seconds with
 # no speakable token, the turn ends with the same apology as a ReadTimeout.
 FIRST_SPOKEN_TOKEN_S = 8.0
+# A keyless local OpenAI-compatible gateway (e.g. magpie) ignores whatever Bearer
+# token arrives; the SDK still needs a non-empty string to build a client.
+LOCAL_GATEWAY_API_KEY = "not-needed"
 
 SerializeFn = Callable[[Chat], Any]
 RequestFn = Callable[[Any, dict[str, Any]], Any]
@@ -184,9 +188,16 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
         self.user_role = user_role
         if api_key is None:
             api_key = os.environ.get("OPENROUTER_API_KEY")
+        if api_key is None and base_url and "openrouter.ai" not in base_url:
+            # An explicitly configured non-OpenRouter endpoint (e.g. a local magpie
+            # gateway) carries no credential; if it really wanted one, warmup()
+            # fails loudly at startup rather than mid-conversation.
+            api_key = LOCAL_GATEWAY_API_KEY
         self.client = OpenAI(api_key=api_key, base_url=base_url)
         self._reasoning_effort = (reasoning_effort or "").strip().lower() or None
         self._extra_body = self._build_extra_body(base_url, disable_thinking, self._reasoning_effort)
+        if self._reasoning_effort == "none" and model_name.lower().startswith("omlx/qwen"):
+            self._extra_body = {"chat_template_kwargs": {"enable_thinking": False}}
         self.compactor = build_compactor(self._build_compaction_generate_fn()) if compact_history else None
         # Research runs in this process now; there is no service to point at.
         self.server_tools = ServerToolExecutor()
@@ -280,6 +291,12 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
             return True
         return self.speculative_turns.is_latest(turn_id, turn_revision)
 
+    def _can_release(self, turn: _Turn) -> bool:
+        if turn.wants_audio and self.speculative_turns is not None:
+            if not self.speculative_turns.release_reply(turn.turn_id, turn.turn_revision):
+                return False
+        return not self._is_interrupted(turn)
+
     def _is_interrupted(self, turn: _Turn) -> bool:
         """Single staleness predicate: superseded generation or stale speculative turn."""
         return turn.interrupted(self.cancel_scope, self.speculative_turns)
@@ -326,7 +343,9 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
     ) -> None:
         if instructions:
             if wants_audio:
-                full_instructions = build_voice_system_prompt(instructions, tool_names=tool_names)
+                full_instructions = build_voice_system_prompt(
+                    instructions, tool_names=tool_names, clock_in_turn=self.model_name.lower().startswith("omlx/")
+                )
             else:
                 full_instructions = build_text_system_prompt(instructions)
             logger.info(
@@ -359,7 +378,7 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
         """Emit one sentence batch unless the turn went stale while it was filling."""
         if not batch:
             return
-        if not self._turn_output_allowed(turn.turn_id, turn.turn_revision):
+        if not self._can_release(turn):
             logger.info("LLM generation cancelled (stale speculative turn)")
             return
         yield self._chunk(turn, text=" ".join(batch))
@@ -427,7 +446,7 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
             id=item.id,
             status=item.status,
         )
-        if self._is_interrupted(turn):
+        if not self._can_release(turn):
             logger.info("LLM generation cancelled (stale speculative turn)")
             return
         # Flush assistant text accumulated before this call first (so history
@@ -575,7 +594,7 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
                 spoken = self._spoken_text(turn, event.text)
                 state.clean_text += spoken
                 out = spoken if not turn.wants_audio else spoken.strip()
-                if out and not self._is_interrupted(turn):
+                if out and self._can_release(turn):
                     yield self._chunk(turn, text=out)
         logger.debug(f"Clean text: {state.clean_text}")
         logger.info(f"Tools: {state.tools}")
@@ -651,15 +670,44 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
                     error_message = "Cannot generate a response: no instructions and no input were provided."
                     break
                 round_kwargs = self._round_kwargs(tool_round, research_started, optional_kwargs)
-                api_response = (request_fn or self._request)(api_input, round_kwargs)
-                if api_response is None:
-                    break
-                events = (event_iterator_fn or self._iter_events)(api_response)
                 first_new_tool = len(state.tools)
-                if self.stream:
-                    generation_completed = yield from self._consume_streaming(events, state, turn)
-                else:
-                    generation_completed = yield from self._consume_nonstreaming(events, state, turn)
+                consume = self._consume_streaming if self.stream else self._consume_nonstreaming
+                for attempt in range(2):
+                    api_response = (request_fn or self._request)(api_input, round_kwargs)
+                    if api_response is None:
+                        return False, None
+                    events = (event_iterator_fn or self._iter_events)(api_response)
+                    try:
+                        generation_completed = yield from consume(
+                            voice_events(events) if turn.wants_audio else events, state, turn
+                        )
+                        break
+                    except PlanningDetected:
+                        self._close_response(api_response)
+                        api_response = None
+                        if self._is_interrupted(turn):
+                            return False, None
+                        # Never repeat a tool or an already spoken sentence.
+                        if state.clean_text or state.tools or state.pending:
+                            return False, None
+                        if attempt:
+                            if self._can_release(turn):
+                                yield self._chunk(turn, text="Could you say that another way?")
+                            return False, None
+                        logger.warning("Withheld planning from voice output. Retrying once for a direct answer.")
+                        api_input = [
+                            *api_input,
+                            {
+                                "role": "user",
+                                "type": "message",
+                                "content": [
+                                    {
+                                        "type": "input_text",
+                                        "text": "Answer me directly in one short sentence. Omit all analysis.",
+                                    }
+                                ],
+                            },
+                        ]
                 self._close_response(api_response)
                 api_response = None
                 if not generation_completed:
@@ -687,7 +735,7 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
 
     def _timeout_apology(self, turn: _Turn) -> Iterator[LLMOut]:
         """Canned fallback when the provider read times out (skipped when stale)."""
-        if self._is_interrupted(turn):
+        if not self._can_release(turn):
             return
         # Canned apology carries no language_code (mirrors the prior handlers).
         yield LLMResponseChunk(
@@ -824,7 +872,9 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
         turn_revision = request.turn_revision
         speech_stopped_at_s = request.speech_stopped_at_s
         if request.speak_text is not None:
-            if request.speak_text:
+            if request.speak_text and (
+                not self.speculative_turns or self.speculative_turns.release_reply(turn_id, turn_revision)
+            ):
                 yield LLMResponseChunk(
                     text=request.speak_text,
                     language_code=request.language_code,

@@ -35,7 +35,7 @@ def test_prompt_assembly_byte_identical():
     expected_text = (
         "You are a helpful assistant in a text conversation.\n\n"
         "## Context\n"
-        "Current date and time: Tuesday, September 8, 2026, 9:35 PM (UTC).\n\n"
+        "Current date and time: Tuesday, September 8, 2026, 9:35 PM (UTC). Use this exact day and time; never mention a different one.\n\n"
         "## Session Prompt\n"
         "Be helpful.\n\n"
         "TOOL DEFINITIONS\n\n"

@@ -6,6 +6,7 @@ from copy import deepcopy
 from dataclasses import dataclass, fields
 from queue import Queue
 from threading import Event
+from time import monotonic
 from types import FrameType
 from typing import Any, Literal, Optional, Sequence
 
@@ -30,6 +31,7 @@ from chatbot.backend_registry import (
     select_backend,
 )
 from chatbot.pipeline.cancel_scope import CancelScope
+from chatbot.pipeline.events import ListeningCueEvent
 from chatbot.pipeline.queue_types import (
     AudioInItem,
     AudioOutItem,
@@ -172,6 +174,17 @@ def _build_handlers(
         defer_setup=True,
     )
     tts = create_backend_handler(tts_backend, context(lm_processed_queue, send_audio_chunks_queue))
+
+    def signal_listening(turn: str, revision: int) -> None:
+        # A cached, optional side-channel sound never enters the model or
+        # TTS queues. No request, response, history item or playback commit.
+        audio = tts.listening_audio
+        if audio and not response_playing.is_set():
+            text_output_queue.put_nowait(
+                ListeningCueEvent(turn_id=turn, turn_revision=revision, audio=audio, expires_at=monotonic() + 0.25)
+            )
+
+    stt.on_listening_pause = signal_listening
     return [vad, stt, notifier, llm, processor, tts]
 
 

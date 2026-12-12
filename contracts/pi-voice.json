@@ -111,6 +111,25 @@
       }
     }
   },
+  "enrollment": {
+    "_doc": "Separate setup-only pipes. Voice outputs mono PCM16 little-endian until stdin closes. The setup worker emits one JSON update per line. Only save after ready commits the profile. EOF discards it.",
+    "captureFlag": "--enrollment-pcm",
+    "sampleRate": 16000,
+    "workerFlag": "--worker",
+    "saveLine": "save\n",
+    "updates": [
+      {"state": "recording", "seconds": 1.2, "target": 20, "level": 0.5},
+      {"state": "ready"},
+      {"state": "saved"},
+      {"state": "error", "message": "Microphone unavailable"}
+    ]
+  },
+  "listeningCue": {
+    "_doc": "Optional Realtime session flag and server event. Audio is base64 mono 24 kHz PCM16. No response or history item.",
+    "option": "listening_cues",
+    "type": "input_audio_buffer.listening",
+    "audio": "string"
+  },
   "voiceHistory": {
     "_doc": "The startup pack: a JSON array of turns in this environment variable, set by the extension when it spawns Voice.",
     "env": "VOICE_HISTORY",
@@ -138,60 +157,12 @@
     "legacyPi": "[PI]"
   },
   "worker": {
-    "_doc": "NDJSON between the extension and the pi-durable worker host (pi-voice/src/worker/host.mjs). This is the parallel path: one host process runs N jobs at once, each in its own conversation. `list` and `status` are the read-only coordination verbs; `spawn` on a live id steers it.",
-    "singleModes": ["single", "steer", "pi", "off"],
-    "env": {
-      "host": "VOICE_WORKER_HOST",
-      "model": "VOICE_WORKER_MODEL",
-      "provider": "VOICE_WORKER_PROVIDER"
-    },
-    "in": {
-      "spawn": {
-        "id": "string",
-        "brief": "string",
-        "effort": "thinkingEffort"
-      },
-      "stop": {
-        "id": "string"
-      },
-      "status": {
-        "id": "string",
-        "request": "string"
-      },
-      "list": {},
-      "quit": {}
-    },
-    "out": {
-      "ready": {
-        "model": "string"
-      },
-      "progress": {
-        "id": "string",
-        "tool": "string",
-        "phase": "progressPhase",
-        "summary": "string",
-        "active": "string"
-      },
-      "job": {
-        "id": "string",
-        "status": "jobStatus",
-        "note": "string?"
-      },
-      "result": {
-        "id": "string",
-        "speak": "string",
-        "full": "string"
-      },
-      "status": {
-        "id": "string",
-        "payload": "string"
-      },
-      "list": {
-        "jobs": "string"
-      },
-      "error": {
-        "message": "string"
-      }
-    }
+    "_doc": "`VOICE_WORKERS` mode list. Jobs always run in the single Pi session now; the pi-durable worker host and its NDJSON protocol were removed. The mode list survives only so `pv.py` can pin VOICE_WORKERS=single explicitly.",
+    "singleModes": [
+      "single",
+      "steer",
+      "pi",
+      "off"
+    ]
   }
 }

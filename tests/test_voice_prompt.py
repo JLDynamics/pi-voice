@@ -84,6 +84,17 @@ def test_identity_survives_a_long_session_tool_block():
     assert tools_inside > last_tool
 
 
+def test_the_date_line_forbids_inventing_a_different_day():
+    """A local voice model once answered "Saturday morning" on a Friday: the
+    date was already in the prompt, so the prompt must also forbid guessing
+    another — the rule sits in the context line and again in the voice rules,
+    which the model weights most."""
+    prompt = build_voice_system_prompt("Be concise.", now=NOW)
+
+    assert "never mention a different one" in prompt
+    assert "Never invent or imply a different day, date, or time" in prompt
+
+
 def test_format_now_reads_like_speech():
     assert format_now(datetime(2026, 1, 1, 0, 5)) == "Thursday, January 1, 2026, 12:05 AM"
     assert format_now(datetime(2026, 12, 25, 13, 0, tzinfo=timezone.utc)) == "Friday, December 25, 2026, 1:00 PM (UTC)"
@@ -149,7 +160,7 @@ def test_research_section_follows_the_published_tools():
     assert "Pi owns permissions and approvals" in via_pi
     assert "missing save destination" in via_pi
     assert "not a new research question" in via_pi
-    assert "each brief is its own job" in via_pi
+    assert "only one job runs at a time" in via_pi
     assert "ask_pi" not in via_pi
     assert "pi_status" not in via_pi
     assert "pi_results" not in via_pi
@@ -181,10 +192,12 @@ def test_mid_job_handoff_is_a_steer_not_a_queue():
     first finding was never reported."""
     prompt = build_voice_system_prompt(PERSONA, now=NOW, tool_names=["spawn_thinking", "stop_thinking"])
     handoff = prompt[prompt.index("## Working with Pi") :]
-    # Parallel workers are the default now, so the steer wording is the
-    # exception: the tool result says which one happened.
-    assert "Normally each brief is its own job" in handoff
-    assert "Only when the tool result says you steered it" in handoff
+    # Jobs always run in the single Pi session, so a mid-job handoff always
+    # steers: the prompt must not leave room for a "started alongside" reading.
+    assert "That steers Pi: the latest brief wins and replaces the current task" in handoff
+    assert "only one job runs at a time" in handoff
+    for banned in ("alongside", "each brief is its own job"):
+        assert banned not in handoff.lower(), banned
     assert "Okay, I've redirected Pi to that instead." in handoff
     assert "say the first is being replaced and they can ask again after" in handoff
     ban = "Never say it is queued or runs after that or next;"

@@ -32,15 +32,9 @@ def test_ci_runs_pi_voice_tests_through_package_json() -> None:
     assert "node --test" not in CI, "ci.yml spells a node --test glob; run `npm test` in pi-voice instead"
 
 
-def test_ci_installs_worker_dependencies_before_tests() -> None:
-    assert re.search(r"working-directory: pi-voice/src/worker\s+run: npm ci", CI), (
-        "pi-voice/src/worker/config.test.ts imports pi-ai; ci.yml must `npm ci` in pi-voice/src/worker"
-    )
-
-
 def test_docs_list_every_package_json_test_glob() -> None:
     globs = [f"pi-voice/{g}" for g in _package_test_globs()]
-    assert len(globs) >= 2, "pi-voice/package.json test script lost a glob"
+    assert globs, "pi-voice/package.json test script lost its glob"
     for name, text in DOCS.items():
         commands = re.findall(r"node --test ([^\n`#]+)", text)
         assert commands, f"{name} has no `node --test` command"

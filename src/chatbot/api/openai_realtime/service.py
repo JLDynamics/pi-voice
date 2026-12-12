@@ -1,7 +1,9 @@
 import logging
+import os
 from collections.abc import Mapping
 from queue import Queue
 from threading import Event as ThreadingEvent
+from time import monotonic
 from typing import Any, Callable, Literal, Optional, Union
 
 from openai.types.realtime import (
@@ -49,6 +51,7 @@ from chatbot.LLM.chat import Chat
 from chatbot.LLM.chat_factories import make_user_message
 from chatbot.pipeline.events import (
     AssistantTextEvent,
+    ListeningCueEvent,
     PipelineEvent,
     ResponseFailedEvent,
     SpeechStartedEvent,
@@ -69,6 +72,12 @@ logger = logging.getLogger(__name__)
 class ResponseSpeakEvent(BaseModel):
     type: Literal["response.speak"] = "response.speak"
     text: str
+
+
+class ListeningAudioEvent(BaseModel):
+    type: Literal["input_audio_buffer.listening"] = "input_audio_buffer.listening"
+    event_id: str
+    audio: str
 
 
 class InputAudioBufferTurnAdmittedEvent(BaseModel):
@@ -116,6 +125,7 @@ ServerEvent = Union[
     InputAudioBufferSpeechStartedEvent,
     InputAudioBufferSpeechStoppedEvent,
     InputAudioBufferTurnAdmittedEvent,
+    ListeningAudioEvent,
     ConversationItemCreatedEvent,
     ConversationItemInputAudioTranscriptionDeltaEvent,
     ConversationItemInputAudioTranscriptionCompletedEvent,
@@ -141,6 +151,9 @@ class ConnState(BaseModel):
     session_id: str = Field(default_factory=lambda: generate_id("session"))
     conversation_id: str = Field(default_factory=lambda: generate_id("conv"))
     runtime_config: RuntimeConfig = Field(default_factory=RuntimeConfig)
+    listening_cues: bool = False
+    last_cue_turn: str | None = None
+    next_cue_at: float = 0.0
     in_response: bool = False
     response_pending: bool = False
     audio_buffer_has_data: bool = False
@@ -205,6 +218,7 @@ class RealtimeService:
         self.conversation = ConversationHandler(self)
 
         self._pipeline_dispatch: dict[type[PipelineEvent], Callable[..., list[ServerEvent]]] = {
+            ListeningCueEvent: self._on_listening_cue,
             SpeechStartedEvent: self.audio.on_speech_started,
             SpeechStoppedEvent: self.audio.on_speech_stopped,
             TokenUsageEvent: self._on_token_usage,
@@ -239,6 +253,7 @@ class RealtimeService:
             # mutate a Chat tied to a closed session, and don't make further
             # billable LLM calls on its behalf once the splice is suppressed.
             st.runtime_config.chat.close()
+            st.runtime_config.background.close()
             self.total_usage += st.response_usage
             logger.info(
                 "Session %s unregistered — cumulative: input_tokens=%d, output_tokens=%d, audio=%.2fs",
@@ -286,7 +301,13 @@ class RealtimeService:
         return self.session.build_session_updated(conn_id)
 
     def handle_session_update(self, conn_id: str, event: SessionUpdateEvent) -> Optional[RealtimeErrorEvent]:
-        return self.session.handle_session_update(conn_id, event)
+        error = self.session.handle_session_update(conn_id, event)
+        requested = getattr(event.session, "listening_cues", None)
+        if not error and requested is not None:
+            self._state(conn_id).listening_cues = requested is True and os.getenv(
+                "VOICE_LISTENING_CUES", "on"
+            ).lower() not in {"off", "0", "false"}
+        return error
 
     def apply_thinker(self, conn_id: str, value: object) -> RealtimeErrorEvent | None:
         """Set the per-session thinker from a client session.update field."""
@@ -416,7 +437,7 @@ class RealtimeService:
         return not self.speculative_turns.is_latest(turn_id, turn_revision)
 
     def _observe_turn_event(self, event: PipelineEvent) -> None:
-        if self.speculative_turns is None:
+        if self.speculative_turns is None or isinstance(event, ListeningCueEvent):
             return
         self.speculative_turns.observe(
             getattr(event, "turn_id", None),
@@ -462,6 +483,27 @@ class RealtimeService:
                     TurnAdmission(admission_id=admission_id, interrupt_output=interrupt_output)
                 )
         return admitted + events
+
+    def _on_listening_cue(self, conn_id: str, event: ListeningCueEvent) -> list[ServerEvent]:
+        st = self._state(conn_id)
+        now = monotonic()
+        if (
+            not st.listening_cues
+            or not st.runtime_config.allows_think
+            or st.in_response
+            or st.response_pending
+            or st.last_cue_turn == event.turn_id
+            or now < st.next_cue_at
+            or now >= event.expires_at
+            or (st.speculative_turn_id, st.speculative_turn_revision) != (event.turn_id, event.turn_revision)
+            or not self.speculative_turns
+            or not self.speculative_turns.can_signal_listening(event.turn_id, event.turn_revision)
+        ):
+            return []
+        st.last_cue_turn = event.turn_id
+        st.next_cue_at = now + 45
+        logger.info("Listening cue issued for turn=%s rev=%s", event.turn_id, event.turn_revision)
+        return [ListeningAudioEvent(event_id=self._next_event_id(), audio=event.audio)]
 
     def _on_transcription_completed(self, conn_id: str, event: TranscriptionCompletedEvent) -> list[ServerEvent]:
         """Handle a final STT transcription: emit protocol event, append to chat, trigger LM."""
@@ -523,6 +565,7 @@ class RealtimeService:
                 queue.put(
                     GenerateResponseRequest(
                         runtime_config=cfg,
+                        speak_text=cfg.background.answer(response_transcript) if event.owner_verified else None,
                         language_code=event.language_code,
                         turn_id=event.turn_id,
                         turn_revision=event.turn_revision,

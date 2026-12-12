@@ -103,6 +103,18 @@ describe("HistoryStore", () => {
 describe("startupPack", () => {
   const row = (role: DatedTurn["role"], kind: string, text: string, t: string): DatedTurn => ({ role, kind, text, t });
 
+  it("keeps old planning out of voice replay without removing quoted user speech", () => {
+    const t = "2026-10-08T18:00:00.000Z";
+    const [pack] = startupPack([
+      row("assistant", "voice", "So the user is asking about sound. I should answer.", t),
+      row("assistant", "voice", "The user wants to test the mic.", t),
+      row("assistant", "voice", "<think>plan</think>Hi.", t),
+      row("user", "voice", "The user wants to test the mic.", t),
+    ]);
+    assert.match(pack.text, /User: The user wants/);
+    assert.doesNotMatch(pack.text, /Agent:/);
+  });
+
   it("labels Latest and Previous, dates rows, and drops progress chatter", () => {
     const pack = startupPack([
       row("assistant", "voice", "newest answer", "2026-10-08T18:00:00.000Z"),

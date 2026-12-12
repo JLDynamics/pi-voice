@@ -389,6 +389,76 @@ def test_setup_reads_openrouter_api_key(monkeypatch):
     }
 
 
+def test_setup_points_the_client_at_a_configured_base_url(monkeypatch):
+    """A local gateway (e.g. magpie) replaces OpenRouter as the Responses API host."""
+    captured = {}
+
+    class FakeOpenAI:
+        def __init__(self, *, api_key, base_url):
+            captured["base_url"] = base_url
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "secret-from-environment")
+    monkeypatch.setattr(base_openai_compatible_language_model, "OpenAI", FakeOpenAI)
+    monkeypatch.setattr(ResponsesApiModelHandler, "warmup", lambda self: None)
+
+    handler = object.__new__(ResponsesApiModelHandler)
+    handler.setup(api_key=None, base_url="http://127.0.0.1:3425/v1", compact_history=False)
+
+    assert captured["base_url"] == "http://127.0.0.1:3425/v1"
+
+
+def test_base_url_argument_normalizes_to_the_setup_kwarg():
+    """The CLI field responses_api_base_url reaches setup() as base_url."""
+    from chatbot.arguments_classes.responses_api_language_model_arguments import (
+        ResponsesApiLanguageModelHandlerArguments,
+    )
+    from chatbot.backend_registry import LLM_BACKENDS
+
+    config = LLM_BACKENDS["responses-api"].normalize(
+        ResponsesApiLanguageModelHandlerArguments(responses_api_base_url="http://127.0.0.1:3425/v1")
+    )
+
+    assert config["base_url"] == "http://127.0.0.1:3425/v1"
+
+
+def test_setup_runs_keyless_against_a_local_gateway(monkeypatch):
+    """A local gateway carries no credential; the SDK still needs a non-empty key string."""
+    from chatbot.LLM.base_openai_compatible_language_model import LOCAL_GATEWAY_API_KEY
+
+    captured = {}
+
+    class FakeOpenAI:
+        def __init__(self, *, api_key, base_url):
+            captured["api_key"] = api_key
+
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setattr(base_openai_compatible_language_model, "OpenAI", FakeOpenAI)
+    monkeypatch.setattr(ResponsesApiModelHandler, "warmup", lambda self: None)
+
+    handler = object.__new__(ResponsesApiModelHandler)
+    handler.setup(api_key=None, base_url="http://127.0.0.1:3425/v1", compact_history=False)
+
+    assert captured["api_key"] == LOCAL_GATEWAY_API_KEY
+
+
+def test_setup_does_not_invent_a_key_for_openrouter(monkeypatch):
+    """The placeholder stays local-only; OpenRouter without a key must fail loudly."""
+    captured = {}
+
+    class FakeOpenAI:
+        def __init__(self, *, api_key, base_url):
+            captured["api_key"] = api_key
+
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setattr(base_openai_compatible_language_model, "OpenAI", FakeOpenAI)
+    monkeypatch.setattr(ResponsesApiModelHandler, "warmup", lambda self: None)
+
+    handler = object.__new__(ResponsesApiModelHandler)
+    handler.setup(api_key=None, compact_history=False)
+
+    assert captured["api_key"] is None
+
+
 def test_process_read_timeout_ends_response_cleanly():
     handler = _make_handler()
 
@@ -851,3 +921,126 @@ def test_voice_prompt_research_follows_the_session_tools():
     assert "spawn_thinking" in text
     assert "ask_pi" not in text
     assert "curl" not in text
+
+
+def _voice_message(text):
+    return ResponseOutputMessage(
+        id="msg_voice",
+        type="message",
+        role="assistant",
+        status="completed",
+        content=[ResponseOutputText(type="output_text", text=text, annotations=[])],
+    )
+
+
+def _voice_stream(text):
+    # Split even the delimiters across event boundaries.
+    return _make_stream(
+        [
+            *(_make_text_delta_event(c) for c in text),
+            ResponseOutputItemDoneEvent(
+                type="response.output_item.done", output_index=0, sequence_number=len(text), item=_voice_message(text)
+            ),
+        ]
+    )
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_voice_strips_hidden_blocks_before_speech_and_history(stream):
+    handler = _make_handler(stream=stream)
+    text = "<think>private. More notes.</think>Hello.<analysis>hide</analysis> Welcome."
+    result = _voice_stream(text) if stream else _make_response([_voice_message(text)])
+    handler.client = MagicMock()
+    handler.client.responses.create.return_value = result
+    request = _make_request()
+    spoken = [o.text for o in handler.process(request) if isinstance(o, LLMResponseChunk)]
+    assert " ".join(spoken) == "Hello. Welcome."
+    assert request.runtime_config.chat.buffer[-1].content[0].text == "Hello. Welcome."
+
+
+@pytest.mark.parametrize(
+    "opening",
+    [
+        "The user is asking about latency.",
+        "So the user is saying another voice was talking.",
+        "The user wants to test if I can hear them.",
+        "<think>no closing tag",
+    ],
+)
+def test_voice_retries_unmarked_planning_without_speaking_or_replaying_it(opening):
+    handler = _make_handler()
+    handler.client = MagicMock()
+    handler.client.responses.create.side_effect = [_voice_stream(opening), _voice_stream("I hear you.")]
+    request = _make_request()
+    outputs = list(handler.process(request))
+    assert [o.text for o in outputs if isinstance(o, LLMResponseChunk)] == ["I hear you."]
+    assert handler.client.responses.create.call_count == 2
+    assert [item.content[0].text for item in request.runtime_config.chat.buffer] == ["Hi", "I hear you."]
+
+
+def test_voice_retries_at_most_once_and_never_repeats_a_tool():
+    handler = _make_handler()
+    handler.client = MagicMock()
+    handler.client.responses.create.side_effect = lambda **kwargs: _voice_stream("The user is speaking.")
+    outputs = list(handler.process(_make_request()))
+    assert handler.client.responses.create.call_count == 2
+    assert [o.text for o in outputs if isinstance(o, LLMResponseChunk)] == ["Could you say that another way?"]
+    assert isinstance(outputs[-1], EndOfResponse)
+    handler.client.responses.create.reset_mock()
+    handler.client.responses.create.side_effect = lambda **kwargs: _make_stream(
+        [_make_function_call_done_event(), _make_text_delta_event("The user is speaking.")]
+    )
+    outputs = list(handler.process(_make_request()))
+    assert handler.client.responses.create.call_count == 1
+    assert len([o for o in outputs if isinstance(o, LLMResponseChunk) and o.tools]) == 1
+
+
+@pytest.mark.parametrize("line,stamp", [("Hello", False), ("I am growing basil.", False), ("What time is it?", True)])
+def test_local_clock_only_changes_time_sensitive_serialized_input(line, stamp):
+    handler = _make_handler()
+    handler.model_name = "omlx/Qwen4"
+    handler.client = MagicMock()
+    handler.client.responses.create.return_value = _voice_stream("Hi.")
+    request = _make_request("Background")
+    request.runtime_config.chat.add_item(make_user_message(line))
+    list(handler.process(request))
+    items = handler.client.responses.create.call_args.kwargs["input"]
+    assert "Today is " in items[0]["content"][0]["text"]
+    assert items[1]["content"][0]["text"] == "Background"
+    assert items[2]["content"][0]["text"].startswith("[Local time ") is stamp
+    assert request.runtime_config.chat.buffer[1].content[0].text == line
+
+
+@pytest.mark.parametrize("kind", ["stream", "nonstream", "tool", "recall"])
+def test_resume_while_preparing_reply_withholds_first_output_and_history(kind):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from chatbot.pipeline.speculative_turns import SpeculativeTurnTracker
+
+    handler = _make_handler(stream=kind != "nonstream")
+    tracker = handler.speculative_turns = SpeculativeTurnTracker()
+    request = _make_request("What is two plus two?").model_copy(
+        update={"turn_id": "phrase", "turn_revision": 0, "speak_text": "Four." if kind == "recall" else None}
+    )
+    tracker.observe("phrase", 0)
+    assert tracker.wait_for_continuation("phrase", 0, 0, reply_guard_s=0)
+    handler.client = MagicMock()
+    if kind == "tool":
+        result = _make_stream([_make_function_call_done_event()])
+    elif kind == "nonstream":
+        result = _make_response([_voice_message("Four.")])
+    else:
+        result = _voice_stream("Four.")
+    handler.client.responses.create.return_value = result
+
+    tracker.checking_speaker(True)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(list, handler.process(request))
+        with pytest.raises(TimeoutError):
+            pending.result(timeout=0.05)
+        assert tracker.begin_reopen_candidate("phrase", 0) == 1
+        assert tracker.confirm_reopen_candidate("phrase", 0, 1)
+        tracker.checking_speaker(False)
+        outputs = pending.result(timeout=1)
+    assert all(isinstance(o, EndOfResponse) for o in outputs)
+    assert not any(item.role == "assistant" for item in request.runtime_config.chat.buffer)

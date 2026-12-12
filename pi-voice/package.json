@@ -6,7 +6,7 @@
   "description": "Talk in this Pi session. Agent hears and speaks.",
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
-    "test": "node --test 'src/*.test.ts' 'src/worker/*.test.ts'"
+    "test": "node --test 'src/*.test.ts'"
   },
   "keywords": [
     "pi-package"

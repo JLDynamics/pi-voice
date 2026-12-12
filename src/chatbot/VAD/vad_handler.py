@@ -21,6 +21,7 @@ from chatbot.pipeline.events import SpeechStartedEvent, SpeechStoppedEvent
 from chatbot.pipeline.handler_types import VADIn, VADOut
 from chatbot.pipeline.messages import VADAudio
 from chatbot.pipeline.queue_types import TextEventItem
+from chatbot.pipeline.speaker_gate import LiveSpeakerGate, gate_settings
 from chatbot.pipeline.speculative_turns import SpeculativeTurnTracker
 from chatbot.utils.utils import int2float
 
@@ -35,6 +36,7 @@ class _PendingShortSegment:
     active_ms: float
     start_ms: int
     end_ms: int
+    speaker_audio: np.ndarray | None = None
 
 
 # Fragments with less active speech than this are treated as noise and never
@@ -59,6 +61,11 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
     therefore the client's job (browser AEC) plus Silero's speech threshold;
     this handler does not mute the mic when TTS is playing.
     """
+
+    speaker_gate: LiveSpeakerGate | None = None
+    _owner_pauses_ms: tuple[int, ...] = ()
+    _last_owner_end_ms: int | None = None
+    _segment_onset_ms: int | None = None
 
     def setup(
         self,
@@ -86,6 +93,9 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
         smart_turn_cpu_count: int = 1,
         response_playing: Event | None = None,
     ) -> None:
+        settings = gate_settings()
+        if settings.pop("enabled"):
+            self.speaker_gate = LiveSpeakerGate(sample_rate, **settings)
         self.should_listen = should_listen
         self.response_playing = response_playing
         self.sample_rate = sample_rate
@@ -218,6 +228,7 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
 
     def _start_new_turn(self) -> tuple[str, int]:
         self._cancel_pending_reopen()
+        self._smart_turn_records().clear()
         self._turn_counter += 1
         self._current_turn_id = f"turn_{self._turn_counter}"
         self._current_turn_revision = 0
@@ -378,6 +389,8 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
         # while the client streams audio (continuous capture behaves like wall
         # time; push-to-talk style gaps freeze it).
         elapsed_ms = max(0, audio_start_ms - self._last_final_audio_ms)
+        if self.speculative_turns.awaiting_continuation(self._current_turn_id, self._current_turn_revision):
+            return True
 
         # Within the short grace window, any uncommitted turn may reopen.
         # Beyond it, an unanswered turn (no assistant output committed yet)
@@ -547,6 +560,8 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
         # keeps its acoustic gap and its length matches the audio-clock span.
         gap_samples = int(self._short_segment_gap_ms(start_ms) * self.sample_rate / 1000)
         self._pending_short_segment = None
+        if self.speaker_gate and pending.speaker_audio is not None:
+            self.speaker_gate.prepend(pending.speaker_audio)
         parts = [pending.audio]
         if gap_samples > 0:
             parts.append(np.zeros(gap_samples, dtype=segment.dtype))
@@ -567,6 +582,7 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
             active_ms=active_ms,
             start_ms=start_ms,
             end_ms=end_ms,
+            speaker_audio=self.speaker_gate.take_audio() if self.speaker_gate else None,
         )
         logger.info(
             "VAD: holding short segment=%.0fms active=%.0fms (active_min=%sms, merge_max=%sms)",
@@ -712,7 +728,17 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
 
         import torch
 
+        was_triggered = self.iterator.triggered
         vad_output = self.iterator(torch.from_numpy(audio_float32))
+        if self.iterator.triggered and not was_triggered:
+            # Use the first active frame, excluding pre-roll and verification delay.
+            self._segment_onset_ms = self._audio_ms - round(len(audio_int16) * 1000 / self.sample_rate)
+
+        # Only Silero-active frames count for identity. STT still gets the
+        # original waveform, including its pre-roll and natural pauses.
+        gate = self.speaker_gate
+        if gate and self.iterator.frame_active:
+            gate.add_frame(audio_float32)
 
         # Deferred speech_started: only emit once active VAD speech reaches the valid speech threshold.
         is_triggered_now = self.iterator.triggered
@@ -724,10 +750,14 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
                 start_ms,
                 active_speech_duration_ms,
             )
+            if gate and not gate.allows_onset():
+                self.speculative_turns.checking_speaker(gate.checking and active_speech_duration_ms >= 96)
+                return
             self._begin_pending_reopen_if_needed(effective_start_ms)
             active_speech_min_ms = self._active_speech_min_ms(effective_start_ms)
             if effective_active_speech_duration_ms >= active_speech_min_ms:
                 turn_id, turn_revision, reopened = self._ensure_turn_for_speech_start(effective_start_ms)
+                self.speculative_turns.checking_speaker(False)
                 self._speech_started_emitted = True
                 self._log_speech_starts += 1
                 logger.info(
@@ -770,7 +800,11 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
             self._log_speech_ends = 0
             self._last_log_time = now
 
-        yield from self._process_realtime(vad_output, runtime_config)
+        try:
+            yield from self._process_realtime(vad_output, runtime_config)
+        finally:
+            if vad_output is not None:
+                self.speculative_turns.checking_speaker(False)
 
     def _process_realtime(
         self,
@@ -781,6 +815,8 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
         # Handle end of speech
         if vad_output is not None:
             if len(vad_output) == 0:
+                if self.speaker_gate:
+                    self.speaker_gate.clear_segment()
                 logger.info("VAD: phantom trigger (empty buffer), closing speech pair")
                 if self._speech_started_emitted and self.text_output_queue:
                     turn_id, turn_revision = self._current_turn_metadata()
@@ -818,6 +854,7 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
             min_active_ms = 0.0 if self._speech_started_emitted else self._active_speech_min_ms(start_ms)
 
             duration_exceeds_limit = duration_ms > self.max_speech_ms
+            gate = self.speaker_gate
             if active_speech_duration_ms < min_active_ms or duration_exceeds_limit:
                 if (
                     self._short_segment_merge_window_ms() > 0
@@ -827,6 +864,8 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
                 ):
                     self._hold_short_segment(array, active_speech_duration_ms, start_ms, end_ms, min_active_ms)
                 else:
+                    if gate:
+                        gate.clear_segment()
                     logger.info(
                         "VAD: discarding segment=%.0fms active=%.0fms (active_min=%sms, segment_max=%sms)",
                         duration_ms,
@@ -847,6 +886,29 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
                     self._cancel_pending_reopen()
                 self._speech_started_emitted = False
             else:
+                # Check each fresh fragment before concatenating earlier audio.
+                # A previous owner match must never authorize the next speaker.
+                if gate and not gate.finish():
+                    if self._speech_started_emitted and self.text_output_queue:
+                        self.text_output_queue.put(
+                            SpeechStoppedEvent(
+                                audio_end_ms=end_ms,
+                                turn_id=self._current_turn_id,
+                                turn_revision=self._current_turn_revision,
+                                speaker_rejected=True,
+                            )
+                        )
+                    self._speech_started_emitted = False
+                    self._cancel_pending_reopen()
+                    if runtime_config and runtime_config.background.enabled and self.queue_out.empty():
+                        # Only the new fragment, never the verified user's prefix.
+                        # Bound queued work even for continuous TV speech.
+                        yield VADAudio(
+                            audio=array[-30 * self.sample_rate :].copy(),
+                            runtime_config=runtime_config,
+                            background=True,
+                        )
+                    return
                 if stitched_short_segment:
                     logger.info(
                         "VAD: stitched short segment(s) into segment=%.0fms active=%.0fms",
@@ -903,6 +965,20 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
                 self._speculative_raw_audio_prefix = analysis_audio
                 self._speculative_active_speech_ms = turn_active_ms
                 self._last_final_wall_time = time.time()
+                silence_ms = getattr(self.iterator, "min_silence_samples", 0) * 1000 / self.sample_rate
+                owner_verified = bool(gate and gate.owner_verified)
+                if (
+                    owner_verified
+                    and turn_revision
+                    and self._last_owner_end_ms is not None
+                    and self._segment_onset_ms is not None
+                    and not stitched_short_segment
+                ):
+                    gap = self._segment_onset_ms - self._last_owner_end_ms
+                    if 0 < gap <= 8000:
+                        self._owner_pauses_ms = (*self._owner_pauses_ms, gap)[-24:]
+                        logger.info("Owner resumed after %dms (session samples=%d)", gap, len(self._owner_pauses_ms))
+                self._last_owner_end_ms = end_ms - round(silence_ms) if owner_verified else None
                 self._last_final_audio_ms = end_ms
                 if self._should_suppress_reopen_emission(turn_id, turn_revision):
                     # SpeechStopped above still closes the client-side pair;
@@ -921,6 +997,12 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
                 yield VADAudio(
                     audio=output_array,
                     runtime_config=runtime_config,
+                    owner_verified=owner_verified,
+                    owner_pauses_ms=self._owner_pauses_ms if owner_verified else (),
+                    endpoint_probability=self._smart_turn_records().get((turn_id, turn_revision), (False, None))[1]
+                    if turn_id is not None and turn_revision is not None
+                    else None,
+                    silence_ms=silence_ms,
                     turn_id=turn_id,
                     turn_revision=turn_revision,
                     processing_delay_s=processing_delay_ms / 1000.0,
@@ -929,6 +1011,11 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
                 self._speech_started_emitted = False
 
     def on_session_end(self):
+        self._owner_pauses_ms = ()
+        self._last_owner_end_ms = None
+        self._segment_onset_ms = None
+        if self.speaker_gate:
+            self.speaker_gate.reset()
         self.iterator.reset_states()
         self._pending_short_segment = None
         self.iterator.buffer = []

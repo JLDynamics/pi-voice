@@ -138,32 +138,22 @@ final class LiveVoiceBackend: VoiceBackend, HeadlessBackend {
         pcm.micGain = configuredGain > 0 ? Float(configuredGain) : 3.0
 
         do {
-            try await LocalServiceStarter.shared.ensureReady(voice: wsURL)
+            try await LocalServiceStarter.shared.ensureReady(voice: wsURL) {
+                try Task.checkCancellation()
+                guard !closed, connectionGeneration == generation else { throw CancellationError() }
+                try await audio.start()
+            }
         } catch {
             if connectionGeneration == generation { await teardown(emitIdle: false) }
             throw error
         }
-        guard !closed, connectionGeneration == generation, !Task.isCancelled else { return }
-
-        // Open the socket before the audio engine: the TCP/WebSocket handshake
-        // and session.created happen on the network while voice-processing
-        // setup (a few hundred ms) runs on this actor, instead of one after
-        // the other. Mic frames only flow once `connection == .ready`, and a
-        // socket failure meanwhile tears everything down via fail().
-        openWebSocket(generation: generation)
-
-        do {
-            try await audio.start()
-        } catch {
-            fail(error.localizedDescription)
-            throw error
-        }
-
-        if closed || generation != connectionGeneration || Task.isCancelled {
-            audio.stop()
+        guard !closed, connectionGeneration == generation, !Task.isCancelled else {
+            if connectionGeneration == generation { await teardown(emitIdle: false) }
             return
         }
 
+        // Announce readiness only after the device has rendered and the
+        // microphone callback is installed. The server can reply immediately.
         audio.onPlaybackDrained = { [weak self] in
             Task { @MainActor in
                 guard let self, !self.closed, self.connectionGeneration == generation,
@@ -192,6 +182,7 @@ final class LiveVoiceBackend: VoiceBackend, HeadlessBackend {
                 )
             }
         }
+        openWebSocket(generation: generation)
     }
 
     func openWebSocket(generation: UUID) {

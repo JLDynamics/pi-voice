@@ -87,12 +87,17 @@ class SmartTurnAnalyzer:
     @staticmethod
     def _download_model() -> Path:
         try:
-            from huggingface_hub import hf_hub_download
+            from huggingface_hub import hf_hub_download, try_to_load_from_cache
         except ImportError as exc:
             raise ImportError(
                 "Smart Turn model download requires huggingface-hub. Install it with `pip install huggingface-hub`."
             ) from exc
 
+        # The filename pins the model version. A warm start should never
+        # block on a remote metadata check for an already installed model.
+        cached = try_to_load_from_cache(repo_id=MODEL_REPO_ID, filename=MODEL_FILENAME)
+        if isinstance(cached, str) and Path(cached).is_file():
+            return Path(cached)
         return Path(
             hf_hub_download(
                 repo_id=MODEL_REPO_ID,

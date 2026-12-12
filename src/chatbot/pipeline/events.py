@@ -40,6 +40,7 @@ class SpeechStoppedEvent(PipelineEvent):
     type: Literal["speech_stopped"] = "speech_stopped"
     duration_s: float = 0.0
     audio_end_ms: int = 0
+    speaker_rejected: bool = Field(default=False, exclude=True)
     turn_id: str | None = None
     turn_revision: int | None = None
 
@@ -47,9 +48,18 @@ class SpeechStoppedEvent(PipelineEvent):
 # ── Transcription events (TranscriptionNotifier) ─────────────────────
 
 
+class ListeningCueEvent(PipelineEvent):
+    type: Literal["listening_cue"] = "listening_cue"
+    turn_id: str
+    turn_revision: int
+    audio: str
+    expires_at: float
+
+
 class TranscriptionCompletedEvent(PipelineEvent):
     type: Literal["transcription_completed"] = "transcription_completed"
     transcript: str
+    owner_verified: bool = Field(default=False, exclude=True)
     language_code: Optional[str] = None
     turn_id: str | None = None
     turn_revision: int | None = None

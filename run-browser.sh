@@ -13,9 +13,11 @@ export PYTHONPATH="$HERE/src${PYTHONPATH:+:$PYTHONPATH}"
 
 CHATBOT_ENV="${CHATBOT_ENV:-$HOME/.config/chatbot/env}"
 if [[ -f "$CHATBOT_ENV" ]]; then
+  saved_gate="${SPEAKER_GATE:-}"
   saved_openrouter="${OPENROUTER_API_KEY:-}"
   # shellcheck disable=SC1090
   source "$CHATBOT_ENV"
+  [[ -n "$saved_gate" ]] && export SPEAKER_GATE="$saved_gate"
   [[ -n "$saved_openrouter" ]] && OPENROUTER_API_KEY="$saved_openrouter"
   export OPENROUTER_API_KEY
 fi

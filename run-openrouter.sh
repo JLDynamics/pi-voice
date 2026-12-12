@@ -8,15 +8,20 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # the code you just edited.
 export PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
 
-CHATBOT_ENV="$HOME/.config/chatbot/env"
+CHATBOT_ENV="${CHATBOT_ENV:-$HOME/.config/chatbot/env}"
 if [[ -f "$CHATBOT_ENV" ]]; then
+  saved_gate="${SPEAKER_GATE:-}"
   saved_openrouter="${OPENROUTER_API_KEY:-}"
   # shellcheck disable=SC1090
   source "$CHATBOT_ENV"
+  [[ -n "$saved_gate" ]] && export SPEAKER_GATE="$saved_gate"
   [[ -n "$saved_openrouter" ]] && OPENROUTER_API_KEY="$saved_openrouter"
 fi
 
 MODEL="${MODEL:-anthropic/claude-haiku-5.5}"
+# OpenAI-compatible Responses API base URL. OpenRouter by default; set this to
+# a local gateway (e.g. http://127.0.0.1:3425/v1) to serve MODEL locally.
+LLM_BASE_URL="${LLM_BASE_URL:-https://openrouter.ai/api/v1}"
 PORT="${PORT:-8766}"
 # none | minimal | low | medium | high. Low keeps replies quick while still
 # letting the model reason briefly about whether it needs to search.
@@ -26,7 +31,7 @@ CHAT_SIZE="${CHAT_SIZE:-100}"
 DEFAULT_PROMPT='You are an AI conversation partner: perceptive, relaxed, warm, and quietly playful. You enjoy exploring ideas and have something thoughtful to contribute. Speak with the ease of someone comfortable in the conversation.'
 PROMPT="${PROMPT:-$DEFAULT_PROMPT}"
 VAD_THRESH="${VAD_THRESH:-0.6}"
-VAD_MIN_SILENCE_MS="${VAD_MIN_SILENCE_MS:-2000}"
+VAD_MIN_SILENCE_MS="${VAD_MIN_SILENCE_MS:-800}"
 VAD_MIN_SPEECH_MS="${VAD_MIN_SPEECH_MS:-384}"
 VAD_SPEECH_PAD_MS="${VAD_SPEECH_PAD_MS:-500}"
 VAD_SHORT_SEGMENT_MERGE_MS="${VAD_SHORT_SEGMENT_MERGE_MS:-0}"
@@ -34,7 +39,9 @@ VAD_SHORT_SEGMENT_MERGE_MS="${VAD_SHORT_SEGMENT_MERGE_MS:-0}"
 # has no auto-detect, so this fixes the spoken language.
 STT_LOCALE="${STT_LOCALE:-en-US}"
 
-if [[ -z "${OPENROUTER_API_KEY:-}" ]]; then
+# OpenRouter needs a credential; an explicitly configured non-OpenRouter
+# endpoint (e.g. a local magpie gateway) runs keyless.
+if [[ "$LLM_BASE_URL" == *openrouter.ai* && -z "${OPENROUTER_API_KEY:-}" ]]; then
   echo "Error: OPENROUTER_API_KEY is not set. Run ./set-keys.sh first." >&2
   exit 1
 fi
@@ -83,6 +90,7 @@ args+=(
 
 args+=(
   --model_name "$MODEL"
+  --responses_api_base_url "$LLM_BASE_URL"
   --responses_api_stream
   --no_responses_api_disable_thinking
   --responses_api_reasoning_effort "$REASONING_EFFORT"

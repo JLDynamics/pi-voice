@@ -156,8 +156,12 @@ def test_default_model_download_uses_v32_cpu_variant(monkeypatch, tmp_path: Path
         calls.append(kwargs)
         return str(downloaded)
 
-    monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(hf_hub_download=fake_download))
+    hub = SimpleNamespace(hf_hub_download=fake_download, try_to_load_from_cache=lambda **kwargs: None)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
 
+    assert SmartTurnAnalyzer._download_model() == downloaded
+    downloaded.touch()
+    hub.try_to_load_from_cache = lambda **kwargs: str(downloaded)
     assert SmartTurnAnalyzer._download_model() == downloaded
     assert calls == [
         {

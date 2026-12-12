@@ -150,16 +150,6 @@ enum HeadlessTools {
         ] as [String: Any],
     ]
 
-    /// Whether this call runs on the durable worker host, which runs N jobs at
-    /// once. On by default; `VOICE_WORKERS=single` (or `steer`/`pi`/`off`) falls
-    /// back to single-session steering. Read from the environment the extension
-    /// spawns Voice with, matching `durableWorkers()` in `pi-voice/src/worker.ts`.
-    static var parallelWorkers: Bool {
-        let mode = (ProcessInfo.processInfo.environment["VOICE_WORKERS"] ?? "").trimmingCharacters(in: .whitespaces).lowercased()
-        if mode.isEmpty { return true }
-        return !["single", "steer", "pi", "off"].contains(mode)
-    }
-
     /// The trimmed `brief` of a `spawn_thinking` call, or "" when missing.
     static func spawnBrief(_ argsJson: String) -> String {
         stringArg(briefArgument, argsJson)

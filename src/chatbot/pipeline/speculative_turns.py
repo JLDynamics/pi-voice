@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
 from threading import Condition
 
@@ -21,11 +22,20 @@ class _ReopenGrace:
     deadline: float
 
 
+@dataclass(frozen=True)
+class _ReplyGuard:
+    turn_id: str
+    revision: int
+    ready_at: float
+
+
 class SpeculativeTurnTracker:
     """Thread-safe revision tracker for raw-audio speculative turns."""
 
     _PENDING_REOPEN_WAIT_TIMEOUT_S = 2.0
     _MAX_TRACKED_TURNS = 2048
+    _SPEAKER_CHECK_TIMEOUT_S = 2.25
+    _MAX_DRAFT_AGE_S = 7.0
 
     def __init__(self, max_tracked_turns: int = _MAX_TRACKED_TURNS) -> None:
         self._condition = Condition()
@@ -34,6 +44,93 @@ class SpeculativeTurnTracker:
         self._committed_revision: dict[str, int] = {}
         self._pending_reopen: dict[str, _PendingReopen] = {}
         self._reopen_grace: dict[str, _ReopenGrace] = {}
+        self._thinking_pause: tuple[str, int] | None = None
+        self._reply_guard: _ReplyGuard | None = None
+        self._speaker_check_until = 0.0
+
+    def checking_speaker(self, active: bool) -> None:
+        """Unverified speech can briefly extend a pause, never supersede a turn."""
+        with self._condition:
+            if bool(self._speaker_check_until) != active:
+                self._speaker_check_until = time.monotonic() + self._SPEAKER_CHECK_TIMEOUT_S if active else 0.0
+                self._condition.notify_all()
+
+    def awaiting_continuation(self, turn_id: str, revision: int) -> bool:
+        with self._condition:
+            if self._thinking_pause == (turn_id, revision):
+                return True
+            guard = self._reply_guard
+            return bool(
+                guard
+                and (guard.turn_id, guard.revision) == (turn_id, revision)
+                and self._latest_revision.get(turn_id) == revision
+                and time.monotonic() < guard.ready_at + self._MAX_DRAFT_AGE_S
+            )
+
+    def can_signal_listening(self, turn_id: str, revision: int) -> bool:
+        with self._condition:
+            return (
+                self._thinking_pause == (turn_id, revision)
+                and self._latest_revision.get(turn_id) == revision
+                and not self._speaker_check_until
+                and turn_id not in self._pending_reopen
+                and turn_id not in self._committed_revision
+            )
+
+    def wait_for_continuation(
+        self,
+        turn_id: str,
+        revision: int,
+        seconds: float,
+        *,
+        reply_guard_s: float | None = None,
+        on_pause: Callable[[str, int], None] | None = None,
+    ) -> bool:
+        """One STT worker per pipeline. A confirmed reopen wakes it immediately."""
+        deadline = time.monotonic() + seconds
+        with self._condition:
+            self._thinking_pause = (turn_id, revision)
+            try:
+                if on_pause and self.can_signal_listening(turn_id, revision):
+                    on_pause(turn_id, revision)
+                while self._latest_revision.get(turn_id) == revision:
+                    # Allow a continuation starting just before the deadline
+                    # to reach the speaker check. Never wait on a stalled mic.
+                    remaining = (
+                        min(deadline + self._SPEAKER_CHECK_TIMEOUT_S, max(deadline, self._speaker_check_until))
+                        - time.monotonic()
+                    )
+                    if remaining <= 0:
+                        if reply_guard_s is not None:
+                            # Hand off to the model without closing the turn. Fast
+                            # answers can be prepared while the mic is still live.
+                            self._reply_guard = _ReplyGuard(turn_id, revision, deadline + reply_guard_s)
+                        return True
+                    self._condition.wait(remaining)
+                return False
+            finally:
+                self._thinking_pause = None
+
+    def release_reply(self, turn_id: str | None, revision: int | None) -> bool:
+        """Recheck the microphone before publishing the first word or tool.
+
+        A verified continuation replaces the draft. A rejected speaker lets it
+        through. Bound the wait even if the input stream stalls mid-check.
+        """
+        if turn_id is None or revision is None:
+            return True
+        with self._condition:
+            guard = self._reply_guard
+            if not guard or (guard.turn_id, guard.revision) != (turn_id, revision):
+                return self._latest_revision.get(turn_id, revision) == revision
+            deadline = max(time.monotonic(), guard.ready_at) + self._SPEAKER_CHECK_TIMEOUT_S
+            while self._latest_revision.get(turn_id) == revision and self._reply_guard == guard:
+                remaining = min(deadline, max(guard.ready_at, self._speaker_check_until)) - time.monotonic()
+                if remaining <= 0:
+                    self._reply_guard = None
+                    return True
+                self._condition.wait(remaining)
+            return False
 
     def observe(self, turn_id: str | None, revision: int | None) -> None:
         if turn_id is None or revision is None:
@@ -417,6 +514,9 @@ class SpeculativeTurnTracker:
 
     def reset(self) -> None:
         with self._condition:
+            self._speaker_check_until = 0.0
+            self._thinking_pause = None
+            self._reply_guard = None
             self._latest_revision.clear()
             self._committed_revision.clear()
             self._pending_reopen.clear()

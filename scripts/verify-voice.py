@@ -228,8 +228,11 @@ def spoken_pcm16(text: str = "hello there, can you hear me") -> bytes:
     work = Path(tempfile.mkdtemp(prefix="voice-mic-"))
     aiff = work / "spoken.aiff"
     wav = work / "spoken.wav"
+    # A gated fixture must use the same synthetic speaker for enrollment
+    # and the probe. The system default may be a different person.
+    voice = os.environ.get("VERIFY_VOICE_SPEAKER")
     subprocess.run(
-        ["say", "-o", str(aiff), text],
+        ["say", *(["-v", voice] if voice else []), "-o", str(aiff), text],
         check=True,
         capture_output=True,
     )
@@ -285,7 +288,8 @@ def gate_pcm16(pcm: bytes, threshold_dbfs: float = -48.0, min_brightness: float 
 
 
 def run_mic_probe(timeout: float = 25) -> dict[str, Any]:
-    """Send spoken PCM through the Mac gate, then the live VAD."""
+    """Follow synthetic speech through the simulated Mac gate to a spoken reply."""
+    import array
     import asyncio
     import base64
 
@@ -306,7 +310,17 @@ def run_mic_probe(timeout: float = 25) -> dict[str, Any]:
             await asyncio.sleep(0.5)
 
     async def once() -> dict[str, Any]:
-        result: dict[str, Any] = {"speech_started": False, "speech_stopped": False, "error": "", "events": []}
+        result: dict[str, Any] = {
+            "speech_started": False,
+            "speech_stopped": False,
+            "admitted": False,
+            "transcript": "",
+            "audio_samples": 0,
+            "peak": 0,
+            "status": "",
+            "error": "",
+            "events": [],
+        }
         raw = spoken_pcm16()
         pcm, open_chunks, total_chunks = gate_pcm16(raw)
         result["gate_open_frac"] = open_chunks / max(total_chunks, 1)
@@ -314,49 +328,65 @@ def run_mic_probe(timeout: float = 25) -> dict[str, Any]:
             result["error"] = f"close-talk gate muted spoken audio ({open_chunks}/{total_chunks} chunks)"
             return result
         ws = await connect()
+
+        # Pace 40 ms frames like the Mac client. Read replies concurrently
+        # so trailing silence doesn't count toward the measured latency.
+        async def send_mic(start: float) -> None:
+            data = pcm + bytes(32000 * 3)
+            for offset in range(0, len(data), 1280):
+                frame = data[offset : offset + 1280]
+                await asyncio.sleep(max(0, start + (offset + len(frame)) / 32000 - time.monotonic()))
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "input_audio_buffer.append",
+                            "audio": base64.b64encode(frame).decode(),
+                        }
+                    )
+                )
+
+        sender = None
         try:
-            await ws.send(json.dumps({"type": "session.update", "session": {"type": "realtime"}}))
-            # Match the Mac client: 40ms of 16 kHz PCM16 mono per append.
-            chunk = 1280
-            for offset in range(0, len(pcm), chunk):
-                await ws.send(
-                    json.dumps(
-                        {
-                            "type": "input_audio_buffer.append",
-                            "audio": base64.b64encode(pcm[offset : offset + chunk]).decode(),
-                        }
-                    )
-                )
-            silence = bytes(chunk * 25)
-            for offset in range(0, len(silence), chunk):
-                await ws.send(
-                    json.dumps(
-                        {
-                            "type": "input_audio_buffer.append",
-                            "audio": base64.b64encode(silence[offset : offset + chunk]).decode(),
-                        }
-                    )
-                )
-            deadline = time.monotonic() + timeout
+            await ws.send(json.dumps({"type": "session.update", "session": {"type": "realtime", "thinker": "luna"}}))
+            start = time.monotonic()
+            clip_end = start + len(pcm) / 32000
+            sender = asyncio.create_task(send_mic(start))
+            deadline = clip_end + timeout
             while time.monotonic() < deadline:
                 try:
                     incoming = await asyncio.wait_for(ws.recv(), timeout=0.5)
                 except TimeoutError:
-                    if result["speech_started"]:
-                        break
                     continue
                 event = json.loads(incoming)
                 kind = event.get("type") or ""
-                result["events"].append(kind)
+                if kind not in result["events"]:
+                    result["events"].append(kind)
                 if kind == "input_audio_buffer.speech_started":
                     result["speech_started"] = True
+                elif kind == "input_audio_buffer.turn_admitted":
+                    result["admitted"] = True
                 elif kind == "input_audio_buffer.speech_stopped":
                     result["speech_stopped"] = True
+                elif kind == "conversation.item.input_audio_transcription.completed":
+                    result["transcript"] = (event.get("transcript") or "").strip()
+                elif kind in {"response.audio.delta", "response.output_audio.delta"}:
+                    samples = array.array("h", base64.b64decode(event["delta"], validate=True))
+                    if samples and not result["audio_samples"]:
+                        result["first_audio_s"] = time.monotonic() - clip_end
+                    result["audio_samples"] += len(samples)
+                    result["peak"] = max(result["peak"], max(map(abs, samples), default=0))
+                elif kind == "response.done":
+                    result["status"] = event["response"]["status"]
                     break
                 elif kind == "error":
                     result["error"] = str(event.get("error") or event)
                     break
+            else:
+                result["error"] = "timed out waiting for a spoken response"
         finally:
+            if sender is not None:
+                sender.cancel()
+                await asyncio.gather(sender, return_exceptions=True)
             await ws.close()
         return result
 
@@ -377,7 +407,7 @@ def verify_talk(report: Report) -> None:
     time.sleep(1.2)
     try:
         probe = run_mic_probe()
-        started = probe.get("speech_started") is True and not probe.get("error")
+        started = probe["speech_started"]
         report.add(
             "live mic speech_started",
             started,
@@ -386,6 +416,24 @@ def verify_talk(report: Report) -> None:
                 if started
                 else f"no speech_started: {probe}"
             ),
+        )
+        # A VAD event alone can hide a failed transcription, a stalled model
+        # or silent TTS. Require at least 100 ms of PCM16 at 24 kHz.
+        spoken = (
+            probe["admitted"]
+            and bool(probe["transcript"])
+            and probe["status"] == "completed"
+            and probe["audio_samples"] >= 2400
+            and probe["peak"] > 100
+            and not probe["error"]
+        )
+        report.add(
+            "live spoken reply",
+            spoken,
+            f"heard {probe['transcript']!r}, first audio {probe['first_audio_s']:.2f}s after clip end, "
+            f"returned {probe['audio_samples'] / 24000:.2f}s of audio"
+            if spoken
+            else str(probe),
         )
     except Exception as exc:
         report.add("live mic speech_started", False, str(exc) or exc.__class__.__name__)

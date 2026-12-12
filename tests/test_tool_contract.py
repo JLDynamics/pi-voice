@@ -131,10 +131,10 @@ def test_mid_job_spawn_thinking_acks_a_steer():
     dispatch = source.split("func executeTool(", 1)[1].split("if name == HeadlessTools.stopThinking", 1)[0]
     # Whether this call steers must be read before ask() makes the new id active.
     assert dispatch.index("let steering = piJobs.hasActive") < dispatch.index("piJobs.ask(")
-    assert "PiJobTracker.handoffAck(id: id, steering: steering, parallel: parallel)" in dispatch
-    # Parallel mode changes what a second brief means, and the ack is the only
-    # place the voice model learns it per call.
-    assert "HeadlessTools.parallelWorkers" in dispatch
+    assert "PiJobTracker.handoffAck(id: id, steering: steering)" in dispatch
+    # Jobs always run in the single Pi session now, so there is no parallel ack
+    # to pick between: the worker host and HeadlessTools.parallelWorkers are gone.
+    assert "parallelWorkers" not in dispatch
     assert '"status": "queued"' not in dispatch
 
     tracker = (SESSION_SOURCES / "PiJobTracker.swift").read_text()
@@ -172,17 +172,14 @@ def test_spawn_thinking_is_not_for_confirmations_or_status():
     assert '"status": "already_working"' in tracker
 
 
-def test_voice_workers_modes_agree_across_languages() -> None:
-    """`VOICE_WORKERS` is read by the extension (TS) and by Voice.app (Swift); both turn parallel jobs off for the same values."""
+def test_voice_workers_modes_match_the_contract() -> None:
+    """`VOICE_WORKERS` is a compatibility switch only.
+
+    The pi-durable worker host was removed, so jobs always run in the single Pi
+    session and nothing reads the variable for dispatch. `pv.py` still pins it, so
+    the documented mode list stays in the contract; guard that it does not drift.
+    """
     modes = json.loads((ROOT / "contracts" / "pi-voice.json").read_text())["worker"]["singleModes"]
-    ts = (ROOT / "pi-voice" / "src" / "worker.ts").read_text()
-    swift = (SESSION_SOURCES / "VoiceTools.swift").read_text()
-    ts_list = re.search(r"SINGLE_WORKER_MODES = \[(.*?)\]", ts, re.S)
-    swift_list = re.search(r"return !\[(.*?)\]\.contains\(mode\)", swift, re.S)
-    assert ts_list and swift_list, "VOICE_WORKERS mode list moved; update this test and the contract together"
-    assert re.findall(r'"(\w+)"', ts_list.group(1)) == modes, (
-        "pi-voice/src/worker.ts differs from contracts/pi-voice.json worker.singleModes"
-    )
-    assert re.findall(r'"(\w+)"', swift_list.group(1)) == modes, (
-        "VoiceTools.parallelWorkers differs from contracts/pi-voice.json worker.singleModes"
+    assert modes == ["single", "steer", "pi", "off"], (
+        "contracts/pi-voice.json worker.singleModes drifted from the documented mode list"
     )

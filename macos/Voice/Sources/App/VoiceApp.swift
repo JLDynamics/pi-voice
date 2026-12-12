@@ -26,6 +26,7 @@ enum VoiceMain {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let session: SessionController
+    private var enrollmentAudio: AudioEngine?
     private var signalSources: [DispatchSourceSignal] = []
 
     private static let defaultWSURL = LocalService.voiceWebSocket
@@ -45,6 +46,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Setup only needs local PCM. Never start a server, restore history
+        // or connect the conversation bridge in this mode.
+        if CommandLine.arguments.contains("--enrollment-pcm") {
+            NSApp.setActivationPolicy(.accessory)
+            Task { await captureEnrollment() }
+            return
+        }
         setenv("VOICE_THINKER", "luna", 1)
         let seeded = VoiceHistoryEnv.parse(ProcessInfo.processInfo.environment[VoiceHistoryEnv.variable])
         if !seeded.isEmpty { session.seedHistory(seeded) }
@@ -55,6 +63,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         HeadlessBridge.shared.attach(session: session)
         if !session.isLive {
             session.toggleSession()
+        }
+    }
+
+    private func captureEnrollment() async {
+        let audio = AudioEngine()
+        enrollmentAudio = audio
+        // EOF means the setup worker quit. This also covers a closed window.
+        FileHandle.standardInput.readabilityHandler = { handle in
+            _ = handle.availableData
+            handle.readabilityHandler = nil
+            DispatchQueue.main.async { NSApp.terminate(nil) }
+        }
+        let pcm = PCMBridge()
+        let gain = UserDefaults.standard.double(forKey: "voice.micGain")
+        if gain > 0 { pcm.micGain = Float(gain) }
+        let output = DispatchQueue(label: "voice.enrollment.pcm")
+        do {
+            try await audio.start()
+            audio.onBuffer = { buffer in
+                guard let bytes = pcm.micPCM16(from: buffer) else { return }
+                output.async {
+                    do { try FileHandle.standardOutput.write(contentsOf: Data(bytes)) }
+                    catch { DispatchQueue.main.async { NSApp.terminate(nil) } }
+                }
+            }
+        } catch {
+            NSLog("[Enrollment] %@", error.localizedDescription)
+            audio.stop()
+            exit(3)
         }
     }
 
@@ -76,6 +113,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let audio = enrollmentAudio { audio.stop(); return }
         LocalServiceStarter.shared.stop()
         Task { await session.end() }
     }

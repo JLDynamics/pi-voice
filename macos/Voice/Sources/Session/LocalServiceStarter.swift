@@ -1,6 +1,6 @@
 import Foundation
 
-/// Start this checkout's voice backend before opening the microphone.
+/// Overlap local backend loading with audio setup before connecting.
 /// Custom service addresses remain externally managed.
 ///
 /// There used to be a second service here — the FastAPI sidecar on `:7860`,
@@ -100,20 +100,15 @@ final class LocalServiceStarter {
         await voiceStatus(LocalService.voiceWebSocket)
     }
 
-    func ensureReady(voice: URL) async throws {
-        guard Self.manages(voice: voice) else { return }
-        if await probe() == .ready { return }
-        try await bringUp()
-    }
-
-    private func bringUp() async throws {
+    func ensureReady(voice: URL, prepareAudio: () async throws -> Void) async throws {
+        guard Self.manages(voice: voice) else { return try await prepareAudio() }
         try Task.checkCancellation()
         var state = await probe()
-        if state == .ready { return }
+        if state == .ready { return try await prepareAudio() }
         if starting {
             try await withCheckedThrowingContinuation { waiters.append($0) }
             state = await probe()
-            if state == .ready { return }
+            if state == .ready { return try await prepareAudio() }
         }
         starting = true
         defer {
@@ -127,7 +122,10 @@ final class LocalServiceStarter {
             // of ours would otherwise keep supervising the ones it replaces.
             await stopOwnLauncher()
         }
-        try spawnLauncher()
+        if state != .starting { try spawnLauncher() }
+        // The service loads in another process while Core Audio starts.
+        // MicCapture stays disarmed for sending until session.created.
+        try await prepareAudio()
         try await waitUntilReady()
     }
 

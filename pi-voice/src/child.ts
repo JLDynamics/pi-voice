@@ -69,6 +69,12 @@ export const toVoice = {
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "../..");
 
+export function openVoiceTool(name: "Pi Voice Setup" | "Pi Conversation Recorder"): void {
+  const setup = join(REPO_ROOT, "pi-voice/build", name + ".app");
+  if (!existsSync(setup)) throw new Error(`Run bash macos/Voice/scripts/build.sh to build ${name}.`);
+  execFileSync("/usr/bin/open", [setup], { timeout: 5000, stdio: "ignore" });
+}
+
 export function voiceBin(): string {
   return (
     process.env.VOICE_BIN ||
@@ -210,7 +216,6 @@ export class VoiceChild {
    * One extension line in Voice's stderr log, so a job id is traceable across
    * this log, Voice's own `[PiJob]` lines, and the `pi-voice.jobs.jsonl` journal.
    */
-  /** One extension line in Voice's stderr log. Public so the worker host can share the log. */
   note(line: string): void {
     this.log?.write(`${new Date().toISOString()} [pi-voice] ${line}\n`);
   }

@@ -42,7 +42,7 @@ export type Job =
 
 export type VoiceState =
   | { tag: "off" }
-  | { tag: "connecting"; mic: Mic; startedAt: number; worker?: { model: string } }
+  | { tag: "connecting"; mic: Mic; startedAt: number }
   | {
       tag: "on";
       pid: ChildPid;
@@ -65,14 +65,11 @@ export type VoiceState =
        * Each `work` hands it to Pi in the delegation and starts it again empty.
        */
       transcript?: readonly TranscriptEntry[];
-      /**
-       * Present when this call runs on the durable worker host. The host holds
-       * N independent jobs, so a new brief does not steer an old one.
-       */
-      worker?: { model: string };
     };
 
 export type VoiceCommand =
+  | { tag: "enroll" }
+  | { tag: "record" }
   | { tag: "toggle" }
   | { tag: "stop" }
   | { tag: "setMic"; closed: boolean }
@@ -96,18 +93,6 @@ export type VoiceEvent =
   | { tag: "jobProgress"; note: string; tool?: string; phase?: ProgressPhase; summary?: string; active?: readonly string[] }
   /** `check_thinking`: answer from the live job, never steering it. */
   | { tag: "statusRequest"; id: WorkId | ""; request: string }
-  /** The durable worker host reported a phase for one job. */
-  | { tag: "workerJob"; id: WorkId; status: JobUpdateStatus; note?: string }
-  /** The durable worker host finished one job. */
-  | { tag: "workerResult"; id: WorkId; speak: string; full: string }
-  /** The durable worker host answered a `status` read. */
-  | { tag: "workerStatus"; id: WorkId | ""; payload: string }
-  /** Every live worker job. */
-  | { tag: "workerList"; jobs: string }
-  /** The durable worker host is up. */
-  | { tag: "workerReady"; model: string }
-  /** The durable worker host failed; fall back to the single Pi session. */
-  | { tag: "workerError"; message: string }
   | { tag: "composerInput"; text: UserText }
   | { tag: "shutdown" };
 
@@ -115,6 +100,8 @@ export type Strip = { line1: string; line2: string };
 
 export type Effect =
   | { tag: "reapOrphans" }
+  | { tag: "openEnrollment" }
+  | { tag: "openRecorder" }
   | { tag: "spawn" }
   | { tag: "quitChild" }
   | { tag: "setMic"; closed: boolean }
@@ -134,10 +121,6 @@ export type Effect =
       note?: string;
     }
   | { tag: "abortWork" }
-  /** Send a job to the durable worker host instead of the single Pi session. */
-  | { tag: "workerSpawn"; id: WorkId; brief: UserText; effort: ThinkingEffort }
-  | { tag: "workerStop"; id: WorkId }
-  | { tag: "workerAsk"; id: WorkId | ""; request: string }
   | { tag: "recordTurn"; turn: VoiceHistoryTurn; turnKind: TurnKind }
   | { tag: "paint"; strip: Strip | null }
   | { tag: "notify"; message: string; kind: "info" | "warning" | "error" }

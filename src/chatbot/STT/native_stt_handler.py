@@ -27,13 +27,14 @@ import pathlib
 import shutil
 import subprocess
 from time import perf_counter
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 import numpy as np
 
 from chatbot.pipeline.handler_types import STTIn, STTOut
 from chatbot.pipeline.messages import Transcription
 from chatbot.STT.base_stt_handler import BaseSTTHandler
+from chatbot.STT.turn_timing import hesitation_only, listening_pause, pause_budget_s, thinking_pause_ms
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +112,8 @@ def language_of(locale: str) -> str:
 class NativeSTTHandler(BaseSTTHandler):
     """Transcribe finalized utterances with Apple's on-device speech engine."""
 
+    on_listening_pause: Callable[[str, int], None] | None = None
+
     def setup(
         self,
         locale: str = "en-US",
@@ -124,6 +127,7 @@ class NativeSTTHandler(BaseSTTHandler):
         self.locale = locale
         self.timeout_s = timeout_s
         self.prepare_timeout_s = prepare_timeout_s
+        self.pause_ms = thinking_pause_ms()
         self.last_language = language_of(locale)
         self.sample_rate = 16000
         self.helper: pathlib.Path | None = None
@@ -170,6 +174,13 @@ class NativeSTTHandler(BaseSTTHandler):
         # the network. Locally the audio is free and the full utterance gives
         # the engine the context it needs for punctuation, so there is no
         # resume mark to keep and no partial text to stitch.
+        if vad_audio.background:
+            cfg = vad_audio.runtime_config
+            if cfg is not None and cfg.background.enabled:
+                text, error = self._transcribe(audio, background=True)
+                if not error:
+                    cfg.background.remember(text)
+            return
         text, error = self._transcribe(audio)
 
         logger.info(
@@ -182,8 +193,51 @@ class NativeSTTHandler(BaseSTTHandler):
             f" error={error}" if error else "",
         )
 
+        tracker = self.speculative_turns
+        if (
+            tracker
+            and text
+            and self.last_language == "en"
+            and vad_audio.silence_ms is not None
+            and vad_audio.turn_id is not None
+            and vad_audio.turn_revision is not None
+        ):
+            if self.pause_ms and hesitation_only(text):
+                # Close the input item without asking the model to answer "um".
+                text = ""
+            else:
+                budget = pause_budget_s(
+                    text,
+                    vad_audio.endpoint_probability,
+                    vad_audio.silence_ms,
+                    self.pause_ms,
+                    pauses_ms=vad_audio.owner_pauses_ms,
+                    revision=vad_audio.turn_revision,
+                )
+                elapsed = perf_counter() - vad_audio.created_at_s
+                remaining = max(0.0, budget - elapsed)
+                # Prepare the answer during the last part of the expected pause.
+                # Hold its first word (and any tools) until the mic is clear.
+                guard = None
+                if vad_audio.owner_verified and self.pause_ms:
+                    earliest = (min(self.pause_ms, 1400) - vad_audio.silence_ms) / 1000
+                    release_in = max(remaining, earliest - elapsed)
+                    remaining = max(0.0, release_in - 0.65)
+                    guard = release_in - remaining
+                if remaining:
+                    logger.info("Waiting %.2fs for a possible continuation of %s", remaining, vad_audio.turn_id)
+                cue = None
+                if vad_audio.owner_verified and listening_pause(
+                    text, vad_audio.active_speech_ms or 0, vad_audio.endpoint_probability, remaining
+                ):
+                    cue = self.on_listening_pause
+                if (remaining or guard is not None) and not tracker.wait_for_continuation(
+                    vad_audio.turn_id, vad_audio.turn_revision, remaining, reply_guard_s=guard, on_pause=cue
+                ):
+                    return
         yield Transcription(
             text=text,
+            owner_verified=vad_audio.owner_verified,
             language_code=self.last_language,
             turn_id=vad_audio.turn_id,
             turn_revision=vad_audio.turn_revision,
@@ -192,7 +246,7 @@ class NativeSTTHandler(BaseSTTHandler):
             active_speech_ms=vad_audio.active_speech_ms,
         )
 
-    def _transcribe(self, audio: np.ndarray) -> tuple[str, Optional[str]]:
+    def _transcribe(self, audio: np.ndarray, *, background: bool = False) -> tuple[str, Optional[str]]:
         """(text, error). Any failure yields empty text plus a code."""
         if len(audio) == 0:
             return "", None
@@ -211,7 +265,7 @@ class NativeSTTHandler(BaseSTTHandler):
                 command,
                 input=to_pcm16(audio),
                 capture_output=True,
-                timeout=self.timeout_s,
+                timeout=min(2.0, self.timeout_s) if background else self.timeout_s,
             )
         except subprocess.TimeoutExpired:
             logger.error("Native STT timed out after %.1fs", self.timeout_s)

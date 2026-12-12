@@ -80,11 +80,7 @@ export function openJob(
   // Single-session path: a new routing id for the same live Pi operation, so
   // the old job is superseded (steered away) but its context survives. Explicit
   // stop_thinking still owns cancellation.
-  //
-  // Durable path: every job is its own conversation, so a second brief is a
-  // second job running alongside the first. Nothing is superseded — that is the
-  // difference the parallel workers buy, and the reason this branch exists.
-  if (!state.worker && state.job.tag === "running") {
+  if (state.job.tag === "running") {
     effects.push({ tag: "sendJobUpdate", id: state.job.id, status: "superseded", note: "Task updated; Pi continues" });
   }
   const deliver = state.job.tag === "running" || !world.idle ? "steer" : "plain";
@@ -101,17 +97,7 @@ export function openJob(
   };
   const next: VoiceState = { ...state, job };
   effects.push(
-    // Durable workers run N jobs at once, so a second brief is its own job
-    // rather than a steer. The single-session path keeps the steer.
-    state.worker
-      ? { tag: "workerSpawn", id, brief, effort }
-      : { tag: "sendWork", id, brief, deliver },
-    // A worker job leaves no trace in Pi's session, so the transcript would be
-    // silent while it runs. This custom entry makes it visible; Pi keeps custom
-    // entries out of model context, so the job does not enter Pi's conversation.
-    ...(state.worker
-      ? [{ tag: "upsertFace" as const, id: `work:${id}`, kind: "work" as const, text: brief, final: true }]
-      : []),
+    { tag: "sendWork", id, brief, deliver },
     { tag: "recordTurn", turn: handoffHistoryTurn(brief), turnKind: "work" },
     paint(next, world.now),
   );
@@ -370,9 +356,14 @@ export function snapshotFor(state: VoiceState, world: StepWorld, id: WorkId | ""
       snap.answer = answer.length > SNAPSHOT_HEAD ? `${answer.slice(0, SNAPSHOT_HEAD - 1)}…` : answer;
       snap.answer_chars = answer.length;
     }
+    // A local voice model once answered a handoff by polling check_thinking five
+    // times in two seconds; the tool result is the one instruction it always
+    // follows, so the guard lives here and not only in the system prompt.
+    const noRepoll =
+      "Do not call check_thinking again for this job unless the user asks another status question: progress is pushed to you automatically and the finished answer arrives as [FINAL].";
     snap.note = answer
-      ? "This is Pi's answer so far and the task may still be running. Relay it as a short spoken update in your own words. Do not call stop_thinking for a status question."
-      : "Pi has not written an answer yet. Say briefly what it is doing; do not invent findings. Do not call stop_thinking for a status question.";
+      ? `This is Pi's answer so far and the task may still be running. Relay it as a short spoken update in your own words. Do not call stop_thinking for a status question. ${noRepoll}`
+      : `Pi has not written an answer yet. Say briefly what it is doing; do not invent findings. Do not call stop_thinking for a status question. ${noRepoll}`;
     return snap;
   }
   const last = lastAssistantText(world.branch, null);

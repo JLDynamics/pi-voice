@@ -14,6 +14,7 @@ extension LiveVoiceBackend {
         var sess: [String: Any] = [
             "type": "realtime",
             "instructions": instructions,
+            ListeningCue.option: audio.supportsListeningCue,
             "audio": ["output": ["voice": voice]],
         ]
         let thinker = ProcessInfo.processInfo.environment["VOICE_THINKER"]?.lowercased()
@@ -124,11 +125,8 @@ extension LiveVoiceBackend {
             let steering = piJobs.hasActive
             piJobs.ask(id: id, brief: brief, effort: effort)
             startPiProgressLoop(id: id)
-            // Parallel mode changes what "a second brief" means, and the ack is
-            // the only place the voice model learns it per call.
-            let parallel = HeadlessTools.parallelWorkers
             sendToolOutput(callId: callId, output: Self.json(
-                PiJobTracker.handoffAck(id: id, steering: steering, parallel: parallel)
+                PiJobTracker.handoffAck(id: id, steering: steering)
             ))
             handoffAckCallId = callId
             appendPiJournal(PiJobTracker.journalLine(now: Date(), event: steering ? "steered" : "queued", id: id, brief: brief, extra: ["effort": effort]))

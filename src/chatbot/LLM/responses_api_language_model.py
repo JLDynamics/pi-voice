@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 from collections.abc import Iterator
+from datetime import datetime
 from typing import Any
 
 from openai import Stream
@@ -86,7 +88,32 @@ class ResponsesApiModelHandler(BaseOpenAICompatibleHandler):
     # ── base hooks ──────────────────────────────────────────────────────────--
 
     def _serialize(self, active_chat: Chat) -> Any:
-        return active_chat.to_responses_api_chat()
+        items = active_chat.to_responses_api_chat()
+        # A minute change in the first system message invalidates the local
+        # model's entire prefix cache. Timestamp only the latest request copy.
+        if self._stream_turn and self._stream_turn.wants_audio and self.model_name.lower().startswith("omlx/"):
+            self._stamp_latest_user(items)
+        return items
+
+    @staticmethod
+    def _stamp_latest_user(items: Any) -> None:
+        for item in reversed(items):
+            if item.get("role") == "user":
+                for part in item["content"]:
+                    if part["type"] == "input_text":
+                        # A timestamp on every greeting prompted unsolicited
+                        # bedtime advice. Only supply it for time-sensitive turns.
+                        if not re.search(
+                            r"\b(?:time|clock|hour|minute|early|late|schedule|alarm|remind|today|tonight|now|"
+                            r"morning|afternoon|evening|midnight|noon)\b|几点|时间",
+                            part["text"],
+                            re.I,
+                        ):
+                            return
+                        clock = datetime.now().astimezone().strftime("%I:%M %p %Z")
+                        part["text"] = f"[Local time {clock}]\n{part['text']}"
+                        return
+                return
 
     def _build_optional_kwargs(self, req_tools: Any, req_tool_choice: Any) -> dict[str, Any]:
         optional_kwargs: dict[str, Any] = {}
@@ -126,8 +153,7 @@ class ResponsesApiModelHandler(BaseOpenAICompatibleHandler):
             mapped = self._map_stream_event(raw_event)
             if mapped is None:
                 continue
-            if isinstance(mapped, TextDelta) and mapped.text.strip():
-                self._note_spoken_token()
+            # Only the consumer knows whether a delta contains speakable text.
             yield mapped
 
     @staticmethod

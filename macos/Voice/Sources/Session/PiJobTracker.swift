@@ -131,16 +131,7 @@ struct PiJobTracker {
     /// is active steers it (the extension marks the old id superseded), so the
     /// ack must not read like a second job lining up: Agent once told the user
     /// a new task was waiting behind the first when Pi had already dropped it.
-    static func handoffAck(id: String, steering: Bool, parallel: Bool = false) -> [String: Any] {
-        // Parallel workers: a second brief is its own job running beside the
-        // first, so the ack must not say the earlier task was replaced — it was
-        // not. Codex has the same distinction between create_thread and steering.
-        if steering && parallel {
-            return [
-                "status": "started_alongside", "id": id,
-                "note": "Pi is now running this as a second job, alongside the one already working. Say you have started it too; do not say anything was replaced. Both answers will arrive separately.",
-            ]
-        }
+    static func handoffAck(id: String, steering: Bool) -> [String: Any] {
         guard steering else {
             return [
                 "status": "started", "id": id,
@@ -289,7 +280,7 @@ struct PiJobTracker {
                 payload["answer"] = note
             }
             if !isTerminal(job.state) {
-                payload["note"] = "Relay this as a short spoken update in your own words; it is not finished. Do not call stop_thinking for a status question."
+                payload["note"] = "Relay this as a short spoken update in your own words; it is not finished. Do not call stop_thinking for a status question. Do not call check_thinking again for this job unless the user asks another status question: progress is pushed to you automatically and the finished answer arrives as [FINAL]."
             }
             return payload
         }

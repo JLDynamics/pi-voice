@@ -5,8 +5,9 @@ from openai.types.realtime import RealtimeSessionCreateRequest
 from openai.types.realtime.realtime_audio_config import RealtimeAudioConfig
 from openai.types.realtime.realtime_audio_config_input import RealtimeAudioConfigInput
 from openai.types.realtime.realtime_audio_config_output import RealtimeAudioConfigOutput
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 
+from chatbot.api.openai_realtime.background import BackgroundCaptions
 from chatbot.LLM.chat import Chat
 
 Thinker = Literal["luna", "pi"]
@@ -64,6 +65,11 @@ class RuntimeConfig(BaseModel):
         validate_default=True,
     )
     thinker: Thinker = Field(default_factory=_thinker_from_env)
+    _background: BackgroundCaptions = PrivateAttr(default_factory=BackgroundCaptions)
+
+    @property
+    def background(self) -> BackgroundCaptions:
+        return self._background
 
     @property
     def allows_think(self) -> bool:

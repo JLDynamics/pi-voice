@@ -1331,6 +1331,13 @@ class TestDispatchPipelineEvent:
         assert isinstance(evt, InputAudioBufferSpeechStoppedEvent)
         assert evt.audio_end_ms == 0
 
+    def test_speaker_rejection_closes_early_start_without_admitting(self, service, conn_id, text_prompt_queue):
+        service.dispatch_pipeline_event(conn_id, SpeechStartedEvent(turn_id="t1"))
+        events = service.dispatch_pipeline_event(conn_id, SpeechStoppedEvent(turn_id="t1", speaker_rejected=True))
+        assert [e.type for e in events] == ["input_audio_buffer.speech_stopped", "error"]
+        assert events[1].error.type == "turn_ignored"
+        assert text_prompt_queue.empty()
+
     def test_speech_stopped_same_item_id_as_started(self, service, conn_id):
         started = service.dispatch_pipeline_event(
             conn_id,

@@ -317,3 +317,14 @@ enum VoiceHistoryEnv {
         }
     }
 }
+
+
+/// This event has no response or transcript. A continuation remains the user's turn.
+enum ListeningCue {
+    static let option = "listening_cues"
+    static let event = "input_audio_buffer.listening"
+
+    static func allowed(muted: Bool, talking: Bool, replying: Bool, playing: Bool, echoSafe: Bool) -> Bool {
+        echoSafe && !muted && !talking && !replying && !playing
+    }
+}

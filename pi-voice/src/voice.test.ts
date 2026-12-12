@@ -134,6 +134,30 @@ describe("parseSlash", () => {
     assert.deepEqual(parseSlash("unmute"), { tag: "setMic", closed: false });
   });
 
+  it("opens the conversation recorder without starting Pi voice or changing enrollment", () => {
+    assert.deepEqual(parseSlash("record"), { tag: "record" });
+    assert.deepEqual(handleCommand(off(), { tag: "record" }), {
+      state: off(), effects: [{ tag: "openRecorder" }],
+    });
+    for (const state of [connecting(), on()]) {
+      const next = handleCommand(state, { tag: "record" });
+      assert.equal(next.state, state);
+      assert.deepEqual(tags(next.effects), ["notify"]);
+    }
+  });
+
+  it("opens enrollment only outside a call, without starting a voice session", () => {
+    assert.deepEqual(parseSlash("enroll"), { tag: "enroll" });
+    assert.deepEqual(handleCommand(off(), { tag: "enroll" }), {
+      state: off(), effects: [{ tag: "openEnrollment" }],
+    });
+    for (const state of [connecting(), on()]) {
+      const next = handleCommand(state, { tag: "enroll" });
+      assert.equal(next.state, state);
+      assert.deepEqual(tags(next.effects), ["notify"]);
+    }
+  });
+
   it("unknown", () => {
     assert.deepEqual(parseSlash("whisper"), { tag: "unknown", raw: "whisper" });
   });
@@ -1078,6 +1102,7 @@ describe("check_thinking (statusRequest)", () => {
     assert.equal(payload.elapsed_s, 40);
     assert.equal(payload.doing, "Pi is running a command");
     assert.match(payload.note, /Do not call stop_thinking/);
+    assert.match(payload.note, /Do not call check_thinking again/, "the snapshot must not invite a re-poll");
     // Read-only: the job is still the same live job, and nothing else was sent.
     assert.deepEqual(tags(answered.effects), ["sendSnapshot"]);
     if (answered.state.tag !== "on" || answered.state.job.tag !== "running") throw new Error("job must survive a read");
@@ -1096,6 +1121,7 @@ describe("check_thinking (statusRequest)", () => {
     const payload = JSON.parse(snap && snap.tag === "sendSnapshot" ? snap.payload : "{}");
     assert.match(payload.answer, /retry helper/);
     assert.equal(payload.status, "working", "a mid-turn answer does not mean done");
+    assert.match(payload.note, /Do not call check_thinking again/);
   });
 
   it("reports idle when nothing was handed over, and never invents findings", () => {
